@@ -13,7 +13,7 @@ in brackets, and `AUDIT.md`).
 - **IMPORT_EVICT_FIX**: the game's memory pool imports thrashing on pause-menu exits and turn-backs (§20).
 - **ZONE_FULL_LOAD**: textures of an area loaded at full size and the old ones purged behind the black screen (§24).
 - **SWAP_TUNE**: the cold store aged active-area memory out after 60 s (a 121 ms hitch); 180 s now (§27).
-- **MC1**: the world unloading after the Load menu, see [01](01-world-unload-after-load-menu.html) (§37).
+- **MC1**: the world unloading after the Load menu, see [01](01-world-unload-after-load-menu.pdf) (§37).
 
 ## Visual bugs
 - **CM2b, LIGHT_HIST, HANDLE_ALIGN**: Bongo Bongo's and the water's 15 Hz flashing, the cubemap rounds' alignment (§15, §16).
@@ -35,14 +35,14 @@ in brackets, and `AUDIT.md`).
 - **FSR3_HUD1, FSR3_MEM1, FSR3_CUT1, FSR3_PERF1–4, FSR3_INP1**: AMD FSR 3.1 frame interpolation on the HUD-less 3D, its
   memory guard, clean holds on camera cuts and menus, and its cost (§8, §9, §11, §13).
 - **ACT1, ACT3, ACT4, ACT5, ACT6, ACT6b, ACT2**: actor motion for Link's hair, face, arms and boots, every limb, held
-  objects and moving props, boulders that took each other's places (§10, §12, §28, §30). See [06](06-how-fg-sees-motion.html).
+  objects and moving props, boulders that took each other's places (§10, §12, §28, §30). See [06](06-how-fg-sees-motion.pdf).
 - **HB3, HB4, HB5**: speech bubbles and pickups sliding at 60, fades no longer taken for moving HUD (§16, §17, §35).
 - **HUD1_CROP**: the HUD ghosting in handheld and cropped swapchains (§29).
 - **FL2, FI_NEAR_GUARD, FI_OF_GUARD**: area-entry fades double-exposed, the faded Link in crawlspaces (§35).
 - **CAM_CUT1**: a clean reset on every camera cut (§36).
 - **LL1D**: low latency pacing on in the code, [07](07-lowlat-default.md) (§37).
-- **HB7 + HB8 (+ HB_LOG)**: the R2 / Shoot Arrow prompt, [02](02-r2-prompt-hud-tracking.html) (§39).
-- **FX1, off**: glowing effects shown from the real frame, [03](03-poe-souls-and-glowing-effects.html) (§40).
+- **HB7 + HB8 (+ HB_LOG)**: the R2 / Shoot Arrow prompt, [02](02-r2-prompt-hud-tracking.pdf) (§39).
+- **FX1, off**: glowing effects shown from the real frame, [03](03-poe-souls-and-glowing-effects.pdf) (§40).
 
 ## Picture
 - **MB1**: motion blur for the raw 30, [05](05-motion-blur.md) (§38).
