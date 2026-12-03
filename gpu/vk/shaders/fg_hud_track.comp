@@ -1,0 +1,335 @@
+#version 450
+// (2026-11-28, HB1) Frame generation's HUD tracking: the HUD in pieces, each piece's own move between the two game frames.
+// The speech bubbles over the people in the world move as a whole, at their own speed (hookshot dump 8: +53 and +59 px a
+// game frame where the wall behind them moved +88): laid at the new frame's place they stepped at 30 while the world went at
+// 60; carried along the scene's motion (HM1) their text doubled. Here the HUD (the presented frame against the frame before
+// its HUD: more than 2/255 apart) is cut into the 8 px cells it covers, the touching cells joined into pieces (labels by
+// min-propagation with a jump to the root, 16 rounds), each piece given a slot (64 at most), and each slot's move found by
+// matching its HUD pixels against the frame before's (16 samples a cell; 67 x 25 moves 6 and 4 px apart, -198..198 x
+// -48..48, then 7 x 7 at 1 px around the best). A slot that moves (its best clearly better than staying, and close) goes
+// on the list fg_hud_composite.comp reads: there the piece is drawn at the made frame's time between its two places.
+// One shader, its step by pc.mode (vk_framegen.cpp hb_run), each step a dispatch of its own:
+//  0 CLEAR  over err and tab: zeroes
+//  1 INIT   over the cells: lab_a = the cell's index + 1 where >= 6 of its 64 pixels are HUD, else 0
+//  2 PROP   over the cells: from lab_a into lab_b (pc.flip 0) or back (1): the least label among the 3x3, then its root's
+//  3 SLOTS  over the cells: each root (its own label) takes a slot; lab_b at the root = slot + 1
+//  4 CELLS  over the cells: lab_b = the root's slot + 1 for every cell of a piece; the cells listed (tab row 1)
+//  9 ZERO   over the listed cells: err[NC + 1][slot] += the misfit staying, err[NC][slot] += the samples
+//  5 MATCH  over (move, listed cell): err[move][slot] += the cell's misfit at the move (64ths a sample); a slot whose HUD
+//           already fits staying (under 0.03 a sample: the map, the hearts and buttons still) is left out: the most of it
+//  6 BEST   over the slots: the coarse best move (tab row 2)
+//  7 FINE   over (7x7 move, listed cell): err[NC + 2 + k][slot]
+//  8 PICK   over the slots: the moving ones on tab row 3: [0] their count, then slot and move (dx + 1024 | dy + 1024 << 16)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D cur;        // the new game frame as presented (the crop: the size of the made frames)
+layout(binding = 1) uniform sampler2D cur_scene;  // its HUD-less frame
+layout(binding = 2) uniform sampler2D prev;       // the game frame before, as presented
+layout(binding = 3) uniform sampler2D prev_scene; // its HUD-less frame
+layout(binding = 4, r32ui) uniform uimage2D lab_a;   // a cell's label (GW x GH)
+layout(binding = 5, r32ui) uniform uimage2D lab_b;   // the other one; after CELLS: the cell's slot + 1 (0: none)
+layout(binding = 6, r32ui) uniform uimage2D err;     // (NC + 2 + 49 + 2) x 64: misfit sums by move and slot; [NC]: samples;
+                                                     // (HB7) [EDGE_N]: bright HUD samples, [EDGE_STILL]: those bright in one frame only
+layout(binding = 7, r32ui) uniform uimage2D tab;     // 8192 x 5 (HB8): row 0 slots' roots, [CNT] their count; row 1 the listed
+                                                     // cells (cell | slot << 16), [CNT] their count; row 2 [s] the coarse
+                                                     // best, [64 + s] the misfit staying; row 3 the moving list;
+                                                     // row 4 (HB3) compacted moving cells only, [CNT] their count
+layout(binding = 8, std430) buffer Ind { uint cmd[12]; } ind;   // (HB3) 4 indirect dispatches: MATCH(0), BEST(3), FINE(6), PICK(9)
+layout(push_constant) uniform P { ivec2 size; int mode; int flip; } pc;
+
+// (2026-12-03, HB8: combined-new.log's HB_LOG: the "Shoot Arrow R2" prompt's piece moved by (-15, 3) with 396 cells, 473 samples
+// and not one bright sample listed: the frame's HUD (hearts, item buttons, the map, the prompt's band) came to more than the
+// 2047 cells row 1 could list, and the prompt's letters were among the cells left out. Its moves, and HB7's still test, were
+// judged on its see-through band alone, which follows the scene. The table is 8192 wide now: 8191 cells listed, the counts at
+// [CNT]. vk_framegen.cpp makes it so and dispatches ZERO over 8192)
+const int NX = 67, NY = 25, NC = NX * NY, MAXS = 64, MAXL = 8191, CNT = 8191, TABW = 8192;
+const int EDGE_N = NC + 2 + 49, EDGE_STILL = EDGE_N + 1;   // (HB7)
+const float TH = 2.0 / 255.0;
+ivec2 grid() { return (pc.size + 7) / 8; }
+ivec2 coarse(int i) { return ivec2(-198 + 6 * (i % NX), -48 + 4 * (i / NX)); }
+bool hud_cur(ivec2 p) {
+    const vec3 d = abs(texelFetch(cur, p, 0).rgb - texelFetch(cur_scene, p, 0).rgb);
+    return max(d.r, max(d.g, d.b)) > TH;
+}
+// (2026-12-01, HB2: 48.log's video 1, the frame of the user's screenshot (frame 136): "HYRULE CASTLE TOWN" with pieces of its
+// letters cut out and a "T" and the E's corner drawn a word away. The title (and the "Saving..." spinner beside it) is one piece:
+// its HUD includes the soft dark plate and glow around the letters, see-through, over the moving, fading scene, so it misfit
+// staying by over 0.03 a sample although its letters stood still, the search found a move along the repeated letters (T, L, E)
+// that fit better, and the composite drew the piece "moving": its cells the move had left showed the scene, others a letter
+// from a word away. A piece's moves are now judged on its solid pixels alone (24/255 or more over the scene: letters, a
+// bubble's body and text), where a still piece fits staying to within the encoding; its see-through edges say where the scene
+// under it went, not the piece. RX_VK_FG_HUDTRACK_SOLID=0 is not offered: the old measure is before_hb2's file)
+const float SOLID = 24.0 / 255.0;
+bool solid_cur(ivec2 p) {
+    const vec3 d = abs(texelFetch(cur, p, 0).rgb - texelFetch(cur_scene, p, 0).rgb);
+    return max(d.r, max(d.g, d.b)) > SOLID;
+}
+bool hud_prev(ivec2 p) {
+    const vec3 d = abs(texelFetch(prev, p, 0).rgb - texelFetch(prev_scene, p, 0).rgb);
+    return max(d.r, max(d.g, d.b)) > TH;
+}
+// a cell's misfit at move d (the HUD seen at p in the new frame was at p - d in the one before), in 64ths of a sample
+uint misfit(int cell, ivec2 d, out uint samples) {
+    const ivec2 g = grid(), c = ivec2(cell % g.x, cell / g.x) * 8;
+    uint e = 0u;
+    samples = 0u;
+    for (int sy = 0; sy < 4; sy++)
+        for (int sx = 0; sx < 4; sx++) {
+            const ivec2 p = c + ivec2(sx, sy) * 2 + 1;
+            if (any(greaterThanEqual(p, pc.size)) || !solid_cur(p)) continue;   // (HB2: solid HUD pixels only)
+            samples++;
+            const ivec2 q = p - d;
+            float m;
+            if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pc.size))) m = 1.0;
+            else if (!hud_prev(q)) m = 0.5;
+            else {
+                const vec3 a = abs(texelFetch(cur, p, 0).rgb - texelFetch(prev, q, 0).rgb);
+                m = (a.r + a.g + a.b) / 3.0;
+            }
+            e += uint(m * 64.0);
+        }
+    return e;
+}
+// (2026-12-03, HB7: 107.log + r2-judder.log, videos 14-27-57 and 18-03-38: the "Fire R2" button prompt at the bottom drawn 2-40 px
+// sideways on made frames, its dark see-through band with it. Over Link's moving sword, shield and the sky the band's pixels
+// change with the scene under them, so the prompt misfit "staying" (above HB4's 0.015 a sample) and the search found a move that
+// fit the band better (the band shows the scene, and the scene moved): the composite drew the still prompt part way to it. What
+// cannot follow the scene is the prompt's bright, opaque part: the letters and the button's plate. A sample is bright HUD when it
+// is HUD (2/255 over the scene) and its brightest channel is over 0.75; a see-through dark band over the scene is not. A piece
+// whose bright footprint is the same in both frames (24 bright samples at least, those bright in one frame and not the other
+// 2 % of them at most) is standing still and is never moved: a moving speech bubble takes its white plate and text with it, so
+// its bright footprint changes along its edges (a 2 px step of a 120 px bubble already changes 3 % of it). Counted in ZERO (mode
+// 9) when pc.flip is 1 (vk_framegen.cpp; RX_VK_FG_HUDTRACK_EDGE=0: flip 0, not counted, the rule then never acts), read by
+// COMPACT and PICK. A first version (sharp samples 0.25 over the scene) missed the prompt over bright scenes: its white letters
+// are not 0.25 over a bright sky or shield)
+float maxc(vec3 v) { return max(v.r, max(v.g, v.b)); }
+void edge_still(int cell, int slot) {
+    const ivec2 g = grid(), c = ivec2(cell % g.x, cell / g.x) * 8;
+    uint n = 0u, changed = 0u;
+    for (int sy = 0; sy < 4; sy++)
+        for (int sx = 0; sx < 4; sx++) {
+            const ivec2 p = c + ivec2(sx, sy) * 2 + 1;
+            if (any(greaterThanEqual(p, pc.size))) continue;
+            const bool bc = hud_cur(p) && maxc(texelFetch(cur, p, 0).rgb) > 0.75;
+            const bool bp = hud_prev(p) && maxc(texelFetch(prev, p, 0).rgb) > 0.75;
+            if (bc || bp) n++;
+            if (bc != bp) changed++;
+        }
+    if (n != 0u) imageAtomicAdd(err, ivec2(EDGE_N, slot), n);
+    if (changed != 0u) imageAtomicAdd(err, ivec2(EDGE_STILL, slot), changed);
+}
+bool stands_still(int slot) {
+    const uint n = imageLoad(err, ivec2(EDGE_N, slot)).r;
+    return n >= 24u && float(imageLoad(err, ivec2(EDGE_STILL, slot)).r) <= 0.02 * float(n);
+}
+// (2026-12-02, HB4) Coarse-grid misfit: the 6x4 coarse grid is up to 3 px in X and 2 px in Y from a true integer move,
+// which completely misses 1-2 px white speech-bubble font strokes and lets a distant repeated-letter alias win (causing
+// backwards snaps on slow/medium motion). Taking the best of 5 L1-cached taps (q, q±(2,0), q±(0,2)) only when q itself
+// misses (m > 0.08) guarantees every integer displacement lies within <= 1 px of a coarse tap, while FINE/PICK stay
+// exact 1-px so accuracy is unchanged.
+float sample_err(vec3 cp, ivec2 q) {
+    if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, pc.size))) return 1.0;
+    if (!hud_prev(q)) return 0.5;
+    const vec3 a = abs(cp - texelFetch(prev, q, 0).rgb);
+    return (a.r + a.g + a.b) / 3.0;
+}
+uint misfit_coarse(int cell, ivec2 d) {
+    const ivec2 g = grid(), c = ivec2(cell % g.x, cell / g.x) * 8;
+    uint e = 0u;
+    for (int sy = 0; sy < 4; sy++)
+        for (int sx = 0; sx < 4; sx++) {
+            const ivec2 p = c + ivec2(sx, sy) * 2 + 1;
+            if (any(greaterThanEqual(p, pc.size)) || !solid_cur(p)) continue;
+            const vec3 cp = texelFetch(cur, p, 0).rgb;
+            const ivec2 q = p - d;
+            float m = sample_err(cp, q);
+            if (m > 0.08) {
+                m = min(m, sample_err(cp, q + ivec2(-2, 0)));
+                if (m > 0.08) m = min(m, sample_err(cp, q + ivec2(2, 0)));
+                if (m > 0.08) m = min(m, sample_err(cp, q + ivec2(0, -2)));
+                if (m > 0.08) m = min(m, sample_err(cp, q + ivec2(0, 2)));
+            }
+            e += uint(m * 64.0);
+        }
+    return e;
+}
+uint lab_src(ivec2 c) { return pc.flip == 0 ? imageLoad(lab_a, c).r : imageLoad(lab_b, c).r; }
+void main() {
+    const ivec2 id = ivec2(gl_GlobalInvocationID.xy), g = grid();
+    if (pc.mode == 0) {
+        if (id.x < NC + 2 + 49 + 2 && id.y < MAXS) imageStore(err, id, uvec4(0u));   // (HB7: + the two edge counts)
+        if (id.x < TABW && id.y < 5) imageStore(tab, id, uvec4(0u));
+        return;
+    }
+    if (pc.mode >= 1 && pc.mode <= 4 && any(greaterThanEqual(id, g))) return;
+    const int cell = id.y * g.x + id.x;
+    if (pc.mode == 1) {
+        int n = 0;
+        for (int y = 0; y < 8; y++)
+            for (int x = 0; x < 8; x++) {
+                const ivec2 p = id * 8 + ivec2(x, y);
+                if (all(lessThan(p, pc.size)) && hud_cur(p)) n++;
+            }
+        imageStore(lab_a, id, uvec4(n >= 6 ? uint(cell + 1) : 0u));
+        imageStore(lab_b, id, uvec4(0u));
+        return;
+    }
+    if (pc.mode == 2) {
+        const uint own = lab_src(id);
+        uint m = own;
+        if (own != 0u) {
+            for (int y = -1; y <= 1; y++)
+                for (int x = -1; x <= 1; x++) {
+                    const ivec2 n = id + ivec2(x, y);
+                    if (any(lessThan(n, ivec2(0))) || any(greaterThanEqual(n, g))) continue;
+                    const uint v = lab_src(n);
+                    if (v != 0u) m = min(m, v);
+                }
+            const int r = int(m) - 1;
+            const uint j = lab_src(ivec2(r % g.x, r / g.x));
+            if (j != 0u) m = min(m, j);
+        }
+        if (pc.flip == 0) imageStore(lab_b, id, uvec4(m));
+        else imageStore(lab_a, id, uvec4(m));
+        return;
+    }
+    if (pc.mode == 3) {
+        const uint l = imageLoad(lab_a, id).r;
+        if (l == uint(cell + 1)) {
+            const uint s = imageAtomicAdd(tab, ivec2(CNT, 0), 1u);
+            if (s < uint(MAXS)) {
+                imageStore(lab_b, id, uvec4(s + 1u));
+                imageStore(tab, ivec2(int(s), 0), uvec4(l));
+            } else {
+                imageStore(lab_b, id, uvec4(0u));   // (no slot left: the piece stays where the new frame has it)
+            }
+        }
+        return;
+    }
+    if (pc.mode == 4) {
+        const uint l = imageLoad(lab_a, id).r;
+        if (l == 0u) return;
+        const int r = int(l) - 1;
+        uint sv;
+        if (l == uint(cell + 1)) sv = imageLoad(lab_b, id).r;
+        else {
+            sv = imageLoad(lab_b, ivec2(r % g.x, r / g.x)).r;   // (a root's: written by SLOTS only, read here)
+            imageStore(lab_b, id, uvec4(sv));
+        }
+        if (sv == 0u) return;
+        // (2026-12-03, HB5) Count each slot's true uncapped 8x8 cell count in tab[64 + slot, 0] (unused region of row 0)
+        // so fullscreen fades/overlays (> 1600 cells) are always rejected even when total cells overflow MAXL.
+        imageAtomicAdd(tab, ivec2(64 + int(sv - 1u), 0), 1u);
+        const uint i = imageAtomicAdd(tab, ivec2(CNT, 1), 1u);
+        if (i < uint(MAXL)) imageStore(tab, ivec2(int(i), 1), uvec4(uint(cell) | ((sv - 1u) << 16)));
+        return;
+    }
+    if (pc.mode == 9) {
+        const uint listed = min(imageLoad(tab, ivec2(CNT, 1)).r, uint(MAXL));
+        const int i = id.y * 64 + id.x;
+        if (uint(i) >= listed) return;
+        const uint e = imageLoad(tab, ivec2(i, 1)).r;
+        uint n;
+        const uint m = misfit(int(e & 0xffffu), ivec2(0), n);
+        if (m != 0u) imageAtomicAdd(err, ivec2(NC + 1, int(e >> 16)), m);
+        if (n != 0u) imageAtomicAdd(err, ivec2(NC, int(e >> 16)), n);
+        if (pc.flip != 0) edge_still(int(e & 0xffffu), int(e >> 16));   // (HB7)
+        return;
+    }
+    // (2026-12-02, HB3) COMPACT (single 8x8 workgroup): gather ONLY cells belonging to moving slots (e0 >= 0.03,
+    // 16 <= n < 25600) into tab row 4, and write GPU indirect dispatch sizes so idle frames launch 0 workgroups and
+    // active speech-bubble / pickup frames launch ~20-40x fewer workgroups than the old fixed 53,760-WG dispatch!
+    if (pc.mode == 10) {
+        const uint tid = gl_LocalInvocationIndex;
+        const uint listed = min(imageLoad(tab, ivec2(CNT, 1)).r, uint(MAXL));
+        for (uint i = tid; i < listed; i += 64u) {
+            const uint e = imageLoad(tab, ivec2(int(i), 1)).r;
+            const int s = int(e >> 16);
+            const uint scells = imageLoad(tab, ivec2(64 + s, 0)).r;
+            const uint sn = imageLoad(err, ivec2(NC, s)).r;
+            if (scells >= 1600u || sn < 16u || sn >= 25600u) continue;
+            const float z = float(imageLoad(err, ivec2(NC + 1, s)).r) / 64.0 / float(sn);
+            const float e0_min = sn < 8000u ? 0.015 : 0.03;   // (HB4: track slow 2-5 px bubble/pickup drifts at 60 fps)
+            if (z < e0_min) continue;
+            if (stands_still(s)) continue;   // (HB7: its bright part stands still)
+            const uint dst = imageAtomicAdd(tab, ivec2(CNT, 4), 1u);
+            if (dst < uint(MAXL)) imageStore(tab, ivec2(int(dst), 4), uvec4(e));
+        }
+        memoryBarrierImage();
+        barrier();
+        if (tid == 0u) {
+            const uint mc = min(imageLoad(tab, ivec2(CNT, 4)).r, uint(MAXL));
+            const uint gy = (mc + 7u) / 8u;
+            ind.cmd[0]  = mc > 0u ? uint((NC + 7) / 8) : 0u; ind.cmd[1]  = gy; ind.cmd[2]  = mc > 0u ? 1u : 0u;   // MATCH
+            ind.cmd[3]  = mc > 0u ? 8u : 0u;                 ind.cmd[4]  = mc > 0u ? 1u : 0u; ind.cmd[5]  = mc > 0u ? 1u : 0u;   // BEST
+            ind.cmd[6]  = mc > 0u ? uint((49 + 7) / 8) : 0u; ind.cmd[7]  = gy; ind.cmd[8]  = mc > 0u ? 1u : 0u;   // FINE
+            ind.cmd[9]  = mc > 0u ? 8u : 0u;                 ind.cmd[10] = mc > 0u ? 1u : 0u; ind.cmd[11] = mc > 0u ? 1u : 0u;   // PICK
+        }
+        return;
+    }
+    if (pc.mode == 5 || pc.mode == 7) {
+        const uint mc = min(imageLoad(tab, ivec2(CNT, 4)).r, uint(MAXL));
+        if (uint(id.y) >= mc) return;
+        const uint e = imageLoad(tab, ivec2(id.y, 4)).r;
+        const int c = int(e & 0xffffu), s = int(e >> 16);
+        ivec2 d;
+        int col;
+        uint m;
+        if (pc.mode == 5) {
+            if (id.x >= NC) return;
+            d = coarse(id.x), col = id.x;
+            m = misfit_coarse(c, d);   // (HB4: 5-tap coarse tolerance for 1-2 px font strokes)
+        } else {
+            if (id.x >= 49) return;
+            d = coarse(int(imageLoad(tab, ivec2(s, 2)).r)) + ivec2(id.x % 7 - 3, id.x / 7 - 3), col = NC + 2 + id.x;
+            uint n;
+            m = misfit(c, d, n);
+        }
+        if (m != 0u) imageAtomicAdd(err, ivec2(col, s), m);
+        return;
+    }
+    const uint slots = min(imageLoad(tab, ivec2(CNT, 0)).r, uint(MAXS));
+    if (id.y != 0 || uint(id.x) >= slots) return;
+    const int s = id.x;
+    if (pc.mode == 6) {
+        const float sn = max(float(imageLoad(err, ivec2(NC, s)).r), 1.0);
+        uint best = 0xffffffffu;
+        int bi = 0;
+        for (int i = 0; i < NC; i++) {
+            const ivec2 d = coarse(i);
+            // (HB4) Small distance prior (~0.0003/px in mean error): stops a bogus distant repeated-letter alias
+            // from beating a real small move, while real fast moves (eb ~ 0.02 vs e0 ~ 0.40) still win easily.
+            const uint v = imageLoad(err, ivec2(i, s)).r + uint(float(abs(d.x) + abs(d.y)) * 0.02 * sn);
+            if (v < best) best = v, bi = i;
+        }
+        imageStore(tab, ivec2(s, 2), uvec4(uint(bi)));
+        imageStore(tab, ivec2(64 + s, 2), uvec4(imageLoad(err, ivec2(NC + 1, s)).r));   // (staying: ZERO's)
+        return;
+    }
+    if (pc.mode == 8) {
+        uint best = 0xffffffffu;
+        int bk = 24;
+        for (int k = 0; k < 49; k++) {
+            const uint v = imageLoad(err, ivec2(NC + 2 + k, s)).r;
+            if (v < best) best = v, bk = k;
+        }
+        const float n = float(imageLoad(err, ivec2(NC, s)).r);
+        const float eb = float(best) / 64.0 / max(n, 1.0), e0 = float(imageLoad(tab, ivec2(64 + s, 2)).r) / 64.0 / max(n, 1.0);
+        const ivec2 d = coarse(int(imageLoad(tab, ivec2(s, 2)).r)) + ivec2(bk % 7 - 3, bk / 7 - 3);
+        // (2026-11-30, FS1: a piece of more than 1600 cells, ~5 % of the picture (n is 16 samples a cell), is an overlay over the
+        // scene, a fade or the letterbox, not a speech bubble: never moved. In a fade it was the whole picture, and a part of it
+        // carried at "its" move drew fragments over the black)
+        // (HB3: lowered n >= 40 -> 16 so small floating rupee/item pickups over Link also track smoothly at 60 fps)
+        // (HB4: e0 >= 0.015 for bubbles/pickups catches slow 2-5 px drifts; stricter gate for large moves > 24 px kills backwards snaps)
+        const uint scells = imageLoad(tab, ivec2(64 + s, 0)).r;
+        const float e0_min = n < 8000.0 ? 0.015 : 0.03;
+        const int dist = abs(d.x) + abs(d.y);
+        const bool ok = dist > 24 ? (eb < 0.12 && eb < 0.45 * e0) : (eb < 0.15 && eb < 0.70 * e0);
+        if (scells < 1600u && n >= 16.0 && n < 25600.0 && e0 >= e0_min && ok && dist >= 2 && !stands_still(s)) {   // (HB7)   // (HB5: uncapped cell guard)
+            const uint m = imageAtomicAdd(tab, ivec2(0, 3), 1u);
+            if (m < 16u) {
+                imageStore(tab, ivec2(1 + 2 * int(m), 3), uvec4(uint(s)));
+                imageStore(tab, ivec2(2 + 2 * int(m), 3), uvec4(uint(d.x + 1024) | (uint(d.y + 1024) << 16)));
+            }
+        }
+    }
+}

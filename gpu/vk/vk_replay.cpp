@@ -38,6 +38,12 @@
 #include "vk_dump.h"
 #include "vk_paths.h"   // (log_path: the frame trace in the game folder's logs/)
 #include "vk_gprof.h"
+#ifdef __PROSPERO__
+#include <pthread.h>
+extern "C" int scePthreadGetprio(pthread_t, int*) __attribute__((weak));   // (RP1: libkernel)
+extern "C" int scePthreadSetprio(pthread_t, int) __attribute__((weak));
+extern "C" volatile int hos_dump_pad_presses;   // (DP1: host/nn_hid.c, the L1 + R1 + R3 presses)
+#endif
 #include "vk_framegen.h"
 #include "vk_dlss.h"   // (longshot: dlss_fg_idle)
 #include "vk_fps.h"
@@ -61,6 +67,10 @@
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
+extern "C" int hos_oot_menu_open(void);   // (OCM1: host/oot_menu.c, pause/panel/quick menus)
+extern "C" int hos_oot_hud_gone(void);    // (OCM1: host/oot_menu.c, gameplay HUD absent: ocarina/song/menus/overlays)
+extern std::atomic<int64_t> world_drawn_at;   // (OCM1: vk_draw.cpp)
+extern std::atomic<int64_t> wheel_drawn_at;   // (OCM1: vk_draw.cpp)
 extern std::atomic<bool> movie_networks_slow;   // (vk_draw.cpp: the movie networks left out, issue 109)
 int64_t presents_now;   // (the presents so far, for SlowWatch)
 // (2026-11-21, the sky flash) RX_VK_COND_MERGE (on; =0 off): which read of a condition's words to trust. A report or small
@@ -535,8 +545,19 @@ uint64_t completed() {
 /// submits while the GPU is busy. RX_VK_BATCH_IDLE=0: held until a wait, a present or the cap, as before
 bool batch_gpu_idle() {
     static const bool on = !getenv("RX_VK_BATCH_IDLE") || atoi(getenv("RX_VK_BATCH_IDLE")) != 0;
+    // (2026-12-02, BI1) RX_VK_BATCH_IDLE_MIN=<n> (default 1: unchanged): minimum held command buffers before an
+    // idle-GPU flush fires. On PS5_Mesa every vkQueueSubmit2 pays synchronous sceAgcDriverSubmitDcb + kick-thread
+    // overhead (~7 flushes/frame of 1.5 CBs = 3.7-5.0 ms/frame QSub unlocked); a floor of 4-6 cuts submit churn
+    // while keeping GPU overlap.
+    static const size_t min_cbs = [] {
+        const char* e = getenv("RX_VK_BATCH_IDLE_MIN");
+        const size_t v = e && *e ? (size_t)std::max(1, atoi(e)) : 1u;
+        if (v > 1) logf("vk: batched submits: idle flush requires at least %zu held command buffers (BI1, RX_VK_BATCH_IDLE_MIN)", v);
+        return v;
+    }();
+    if (!on || pend.cbs.size() < min_cbs) return false;
     uint64_t done = 0;
-    return on && vkGetSemaphoreCounterValue(dev.device, batch_tl, &done) == VK_SUCCESS && done >= batch_flushed;
+    return vkGetSemaphoreCounterValue(dev.device, batch_tl, &done) == VK_SUCCESS && done >= batch_flushed;
 }
 bool batch_on() {
     static const bool on = [] {
@@ -1055,6 +1076,25 @@ void occ_collect() {
     }
     end = occ_pending[ready - 1].first + occ_pending[ready - 1].n;
     uint64_t latest = 0;   // (the last submission these queries went out in)
+    static const bool menu_guard_on = !getenv("RX_VK_OCC_MENU_GUARD") || atoi(getenv("RX_VK_OCC_MENU_GUARD")) != 0;
+    static const int64_t menu_hold_ns = [] {
+        const char* e = getenv("RX_VK_OCC_MENU_HOLD_MS");
+        const int64_t ms = e && *e ? std::clamp<int64_t>(atoll(e), 0, 10000) : 1500;
+        return ms * 1000000LL;
+    }();
+    static int64_t occ_hold_until_ns = 0;
+    bool menu_hold = false;
+    if (menu_guard_on) {
+        const int64_t now_ns_occ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch()).count();
+        const int64_t w_at = world_drawn_at.load(std::memory_order_relaxed);
+        const int64_t wh_at = wheel_drawn_at.load(std::memory_order_relaxed);
+        const bool no_world = w_at == 0 || presents_now - w_at > 2;
+        const bool wheel_up = wh_at != 0 && presents_now - wh_at <= 30;
+        const bool active = hos_oot_menu_open() != 0 || hos_oot_hud_gone() != 0 || no_world || wheel_up;
+        if (active) occ_hold_until_ns = now_ns_occ + menu_hold_ns;
+        menu_hold = active || now_ns_occ < occ_hold_until_ns;
+    }
     for (size_t r = 0; r < ready; r++) {
         const OccReport& o = occ_pending.front();
         latest = std::max(latest, o.value);
@@ -1070,11 +1110,23 @@ void occ_collect() {
             const OccSlot& e = occ_slot(o.addr);
             static const bool dry = env_on("RX_VK_OCC_DRY");   // (a test: the queries made and read, the reports left at 4096)
             if (ts == o.ts && e.addr == o.addr && e.seq == o.seq) {
-                if (!dry) guest_cpu_write(o.addr, &sum, 8);
-                (sum ? occ_st.real : occ_st.zero)++;
-                occ_st.sum += sum, occ_st.small += sum && sum < 64;
-                if (o.color) (sum ? occ_st.creal : occ_st.czero)++;
-                occ_st.lag += rec_part_next - o.part;
+                // (2026-12-02, OCM1) While any menu/ocarina/quick-switch/overlay is open (and during the exit hold-off),
+                // never write 0 into an occlusion slot: leaving it visible prevents the 2-3 s world reload on menu exit.
+                if (menu_hold && sum == 0) {
+                    static bool told_ocm1 = false;
+                    if (!told_ocm1) {
+                        told_ocm1 = true;
+                        logf("vk: occlusion queries: keeping world visible while menus/ocarina/overlays are open (+%lld ms grace; OCM1, RX_VK_OCC_MENU_GUARD=0: off)",
+                             (long long)(menu_hold_ns / 1000000LL));
+                    }
+                    occ_st.unknown++;
+                } else {
+                    if (!dry) guest_cpu_write(o.addr, &sum, 8);
+                    (sum ? occ_st.real : occ_st.zero)++;
+                    occ_st.sum += sum, occ_st.small += sum && sum < 64;
+                    if (o.color) (sum ? occ_st.creal : occ_st.czero)++;
+                    occ_st.lag += rec_part_next - o.part;
+                }
             } else {
                 occ_st.stale++;   // (reported again before this one was done: the newer one stands)
             }
@@ -4970,8 +5022,11 @@ uint32_t shot_dimension(const char* text, uint32_t fallback) {
     }
     return value;
 }
-const uint32_t kShotW = shot_dimension(getenv("RX_VK_SHOT_W"), 1280),
-               kShotH = shot_dimension(getenv("RX_VK_SHOT_H"), 720);
+// (2026-12-02, ENV_INIT: read lazily on first use, after main() calls load_longshot_env())
+uint32_t shot_w() { static const uint32_t v = shot_dimension(getenv("RX_VK_SHOT_W"), 1280); return v; }
+uint32_t shot_h() { static const uint32_t v = shot_dimension(getenv("RX_VK_SHOT_H"), 720); return v; }
+#define kShotW (shot_w())
+#define kShotH (shot_h())
 VkImage shot_image = VK_NULL_HANDLE;
 VkImageView shot_view = VK_NULL_HANDLE;   // (longshot: RX_VK_SHOT_MENU's menu draws through it)
 VkBuffer made_buf = VK_NULL_HANDLE;   // (RX_VK_SHOT_MADE: a made frame's readback)
@@ -5353,32 +5408,45 @@ namespace {
 int64_t fps_n = 0;
 std::chrono::steady_clock::time_point fps_t = std::chrono::steady_clock::now();
 
-/// RX_VK_SLOW_LOG=<ms>: a frame that long after the last: its replay's times, for what the stutters are
+/// RX_VK_SLOW_LOG=<ms>: a frame that long after the last: its full per-frame breakdown (replay, lookups, uploads,
+/// textures made/destroyed, pipeline waits, GPU/game outside-replay time), for pinpointing sudden-turn hitches and drops
 void log_slow_frame() {
     static const int limit = getenv("RX_VK_SLOW_LOG") ? atoi(getenv("RX_VK_SLOW_LOG")) : 0;
     if (!limit) return;
     static auto last_t = std::chrono::steady_clock::now();
     static int64_t last[PROF_COUNT];
-    static int64_t last_pl, last_tr, last_d, last_up;
+    static int64_t last_pl, last_tr, last_d, last_up, last_upb, last_pwaits;
+    static uint64_t last_made, last_dgen;
+    static double last_pwait_ms;
     static int logged;
     const auto now = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(now - last_t).count();
     last_t = now;
     int64_t d = 0, sk = 0, di = 0, pl = 0, tr = 0, fl = 0, up = 0, astc = 0, upb = 0;
+    int64_t pskip = 0, pwaits = 0;
+    double pwait_ms = 0;
     draw_stats(&d, &sk, &di, &pl);
+    draw_stats3(&pskip, &pwaits, &pwait_ms);
     shader_stats(&tr, &fl);
     texture_stats(&up, &astc, &upb);
-    if (ms >= limit && d - last_d >= 500 && logged < 800) {
+    const uint64_t made = texture_made(), dgen = texture_destroy_generation();
+    if (ms >= limit && d - last_d >= 200 && logged < 800) {
         logged++;
         const auto dp = [](int i) { return (prof_ns[i] - last[i]) / 1e6; };
-        logf("vk: slow frame at present %lld: %.1f ms; submit %.1f, draw %.1f, descriptors %.1f, pipelines %.1f, programs %.1f, "
-             "commands %.1f, memory sync %.1f, queue submit %.1f, slot wait %.1f; %lld draws, %lld new pipelines, %lld new programs, "
-             "%lld uploads", (long long)presents, ms, dp(PROF_SUBMIT), dp(PROF_DRAW), dp(PROF_DESC), dp(PROF_PIPE), dp(PROF_PROGRAM),
-             dp(PROF_CMDS), dp(PROF_MEMSYNC), dp(PROF_QSUBMIT), dp(PROF_SLOTWAIT), (long long)(d - last_d), (long long)(pl - last_pl),
-             (long long)(tr - last_tr), (long long)(up - last_up));
+        const double sub = dp(PROF_SUBMIT), pres = dp(PROF_PRESENT);
+        const double other = ms - sub - pres;   // game CPU / pacing / GPU wait outside replay
+        logf("vk: slow frame at present %lld: %.1f ms (other %.1f); sub %.1f, pres %.1f, draw %.1f, desc %.1f, lu %.1f, "
+             "upl %.1f, pipe %.1f, prog %.1f, cmd %.1f, disp %.1f, sync %.1f, qsub %.1f, swait %.1f, pwait %.1f; "
+             "%lld draws, %lld pl, %lld prog, %lld upl (%.1f MB), %llu made, %llu dgen",
+             (long long)presents, ms, other, sub, pres, dp(PROF_DRAW), dp(PROF_DESC), dp(PROF_TEXGET), dp(PROF_UPLOAD),
+             dp(PROF_PIPE), dp(PROF_PROGRAM), dp(PROF_CMDS), dp(PROF_DISPATCH), dp(PROF_MEMSYNC), dp(PROF_QSUBMIT),
+             dp(PROF_SLOTWAIT), pwait_ms - last_pwait_ms, (long long)(d - last_d), (long long)(pl - last_pl),
+             (long long)(tr - last_tr), (long long)(up - last_up), (upb - last_upb) / 1048576.0,
+             (unsigned long long)(made - last_made), (unsigned long long)(dgen - last_dgen));
     }
     for (int i = 0; i < PROF_COUNT; i++) last[i] = prof_ns[i];
-    last_pl = pl, last_tr = tr, last_d = d, last_up = up;
+    last_pl = pl, last_tr = tr, last_d = d, last_up = up, last_upb = upb;
+    last_made = made, last_dgen = dgen, last_pwaits = pwaits, last_pwait_ms = pwait_ms;
 }
 
 uint64_t made_ring[32];
@@ -5811,6 +5879,7 @@ void do_present(const nvn_tex* t, const int crop[4]) {
         full_barrier(r.cmd);
         presents++;
         presents_now = presents;
+        flash_diag_present(presents);   // (2026-12-02, RX_VK_FLASH_DIAG: no-op unless env set)
         rec::note_frame();   // (RX_VK_RECORDER_PARTS: the recorder's stats line, a frame)
         wide_sides_tick();
         if (presents == 1) hang_watch_start(), gpu_hang_watch_start();
@@ -5991,6 +6060,30 @@ void do_present(const nvn_tex* t, const int crop[4]) {
             }
             was_down = down;
         }
+#ifdef __PROSPERO__
+        {   // (2026-11-30, DP1) RX_VK_DUMP_PAD=1: L1 + R1 + R3 together (host/nn_hid.c counts the presses) dumps the next frame,
+            // 8 times at most, to RX_VK_DUMP_DIR (/data/hookshot/fdump when unset). The wall shadow, far and near, without FTP
+            static const bool pad_on = env_on("RX_VK_DUMP_PAD");
+            static int seen = -1, pad_left = 8;
+            if (pad_on) {
+                const int n = __atomic_load_n(&hos_dump_pad_presses, __ATOMIC_RELAXED);
+                if (seen < 0) {
+                    seen = n;
+                    if (!getenv("RX_VK_DUMP_DIR")) {
+                        CreateDirectoryA("/data/hookshot", nullptr);
+                        CreateDirectoryA("/data/hookshot/fdump", nullptr);
+                        setenv("RX_VK_DUMP_DIR", "/data/hookshot/fdump", 0);
+                    }
+                    logf("vk: L1 + R1 + R3 dumps the next frame to %s, 8 times at most (DP1, RX_VK_DUMP_PAD)", getenv("RX_VK_DUMP_DIR"));
+                }
+                if (n != seen && pad_left > 0) {
+                    seen = n, pad_left--;
+                    logf("vk: the pad's chord at present %lld: the next frame is dumped (%d left) (DP1)", (long long)presents, pad_left);
+                    dump_request(presents + 1, 1);
+                }
+            }
+        }
+#endif
         {   // (RX_VK_DUMP_FILE=<path>: that file appearing dumps the next frame, and is deleted: a test that steers the
             // game live (HOS_INPUT_LIVE) dumps where it stands)
             // (RX_VK_DUMP_MOD=<m>,<r>[,<n>]: the file arms the next n frames (default 2) whose present is r mod m
@@ -6367,6 +6460,17 @@ void framelog_collect(int slot) {
 }
 } // namespace
 std::atomic<uint32_t> present_kind{0};   // (vk_framegen.cpp: 1 while a made frame goes out)
+// (2026-11-30, PQ0) The last present copy's fence and the steady clock at its submit, and whether it was a made frame: frame
+// generation's pacing thread polls it while it waits for the next present, and logs how long the copies took on the GPU from
+// their submit (the copy is queued on the one graphics queue behind the replay's submits; the pacing's even present calls say
+// nothing about when the copy itself ran)
+std::atomic<uint64_t> pq0_fence{0};
+std::atomic<int64_t> pq0_at{0};
+std::atomic<uint32_t> pq0_kind{0};
+void present_last_copy(VkFence* f, int64_t* at, uint32_t* kind) {
+    const int64_t a = pq0_at.load(std::memory_order_acquire);
+    *f = (VkFence)pq0_fence.load(std::memory_order_relaxed), *at = a, *kind = pq0_kind.load(std::memory_order_relaxed);
+}
 
 // (longshot) One thread in here at a time; the queue's own lock (dev.present_mu, the replay's submits take it too) is held only
 // for the submit and the present. Held over vkAcquireNextImageKHR and the fence, it stopped the replay's submits for as long as
@@ -6460,6 +6564,8 @@ void perf30_flip_rate() {
          want, r);
 }
 #endif
+static bool pq1_present(Frame& f, int slot, uint32_t index, VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkImageView view);
+static void pq1_graphics_note(VkFence done);
 void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkImageView view) {
 #ifdef __PROSPERO__
     perf30_flip_rate();   // (2026-11-23, HOS_PERF_30: above)
@@ -6561,6 +6667,8 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
     }
     if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR) return;
     if (vkResetFences(dev.device, 1, &f.done) == VK_ERROR_DEVICE_LOST) device_lost();
+    if (pq1_present(f, log_slot, index, src, sw, sh, crop, view)) return;   // (PQ1: on the compute queue, presented)
+    pq1_graphics_note(f.done);   // (PQ1: this one on the graphics queue)
     if (vkResetCommandPool(dev.device, f.pool, 0) == VK_ERROR_DEVICE_LOST) device_lost();
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -6707,6 +6815,11 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
         if (res == VK_ERROR_DEVICE_LOST) device_lost();
     }
     const int64_t pt_copy = pt0 ? prof_now() : 0;
+    if (src && !present_defer_into) {   // (PQ0: the copy just submitted, for the pacing thread's log)
+        pq0_fence.store((uint64_t)f.done, std::memory_order_relaxed), pq0_kind.store(present_kind.load(), std::memory_order_relaxed);
+        pq0_at.store(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                     std::memory_order_release);
+    }
     if (present_defer_into) {   // (present ahead: the copy is queued; present_commit shows it at its time)
         present_defer_into->used = true;
         present_defer_into->index = index;
@@ -6721,6 +6834,172 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
     present_out(index, qk);
     present_copy_done = VK_NULL_HANDLE;
     if (pt0) present_times_note(pt0, pt_fence, pt_acq, pt_rec, pt_flush, pt_copy, prof_now(), merge);
+}
+
+// ---- (2026-11-30, PQ1) frame generation's copies to the screen on the compute queue. RX_VK_FG_ASYNC_PRESENT=1 (off by default).
+// The copy of each frame the pacing thread shows (the window's scaling pass and the copy into the swapchain's image) was a
+// submit on the one graphics queue, behind whatever the replay had submitted since: the present call on time, the picture
+// late by the GPU work queued before it (PQ0 measures it). Here, where nothing else needs the graphics queue for it, it goes on
+// the compute family's queue (the presents' own, RX_VK_PRESENT_QUEUE's), which runs beside the graphics one: the set's GPU work
+// is waited for on the CPU first (its recording's value on the timeline, polled; 30 ms at most, then the old path), so the
+// queue never waits for another. Only where the copy is all there is: SDR, the window's own RGBA8 format, no bars, no crop, no
+// CRT filter, no overlay (the menu, the FPS counter and the start-up screen are drawn on the graphics queue), no frame log, no
+// pass timing, no presenter thread, no present ahead. Anything else: the graphics queue as before, the reason logged once
+thread_local uint64_t present_ready_value = 0;   // (vk_framegen.cpp display_main: the set's recording's value, 0 outside it)
+namespace {
+bool pq1_wanted() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_FG_ASYNC_PRESENT");
+        const bool v = e && atoi(e) != 0;
+        if (v) logf("vk: frame generation's copies to the screen on the compute queue where they can be (PQ1, RX_VK_FG_ASYNC_PRESENT)");
+        return v;
+    }();
+    return on;
+}
+void pq1_not(int why, const char* text) {   // (the reason it took the graphics queue, once each)
+    static std::atomic<uint32_t> said{0};
+    if (!(said.fetch_or(1u << why) & (1u << why))) logf("vk: a copy to the screen on the graphics queue: %s (PQ1; said once)", text);
+}
+VkCommandPool pq1_pool[3] = {};
+VkImageView pq1_swz[3] = {};   // (PQ1c: each frame slot's red/blue-swapped view of the picture it copied)
+VkCommandBuffer pq1_cmd[3] = {};
+std::atomic<int64_t> pq1_done{0}, pq1_waited_ns{0};
+std::atomic<bool> pq1_off{false};   // (a submit on the compute queue failed once: the graphics queue from then on)
+// (the last present's queue and fence: a switch between the two queues waits for the other's last copy first, as both use the
+// window scaling pass's one image)
+bool pq1_prev_async = false;
+VkFence pq1_prev_fence = VK_NULL_HANDLE;
+void pq1_switch_wait(bool async_now) {
+    if (pq1_prev_fence && pq1_prev_async != async_now)
+        vkWaitForFences(dev.device, 1, &pq1_prev_fence, VK_TRUE, 100000000ull);   // (100 ms at most)
+}
+}   // namespace
+static void pq1_graphics_note(VkFence done) {   // (a copy on the graphics queue: after the compute queue's last, with PQ1 on)
+    if (!pq1_wanted()) return;
+    pq1_switch_wait(false);
+    pq1_prev_async = false, pq1_prev_fence = done;
+}
+/// (present_image, after the image's acquisition and f.done's reset) The copy on the compute queue and its present: true when
+/// made there, false (nothing recorded, nothing submitted) for the graphics queue's path
+static bool pq1_present(Frame& f, int slot, uint32_t index, VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkImageView view) {
+    if (!pq1_wanted() || !src || !view || !present_ready_value || pq1_off.load(std::memory_order_relaxed)) return false;
+    static const bool copy_only = atoi(getenv("RX_VK_FG_ASYNC_PRESENT")) == 2;   // (=2: the copy there, the present wherever it can be)
+    if (!dev.present_queue || dev.present_family == dev.queue_family || (!dev.present_queue_supported && !copy_only))
+        return pq1_not(0, "no compute queue that presents to the window (RX_VK_FG_ASYNC_PRESENT=2: the copy there all the same)"), false;
+    if (crop || dev.hdr || present_native_pq.load(std::memory_order_relaxed)) return pq1_not(1, "HDR or a cropped picture"), false;
+    // (2026-11-30, PQ1c: the console's surface lists only B8G8R8A8 (44) and its sRGB twin (50), 17.log. The scaling pass then
+    // reads the picture through a view whose red and blue are swapped, so the RGBA8 image it writes holds the bytes in the
+    // window's BGRA order, and the raw copy puts them right)
+    const bool bgra = dev.swap_format == VK_FORMAT_B8G8R8A8_UNORM;
+    if (dev.swap_format != VK_FORMAT_R8G8B8A8_UNORM && !bgra) return pq1_not(2, "the window's format is neither RGBA8 nor BGRA8"), false;
+    if (opts.crt_filter) return pq1_not(3, "a CRT filter"), false;
+    if (framelog_on() || gprof_on() || present_thread_on() || present_defer_into)
+        return pq1_not(4, "the frame log, pass timing, the presenter thread or present ahead"), false;
+    if (menu_overlay_showing()) return pq1_not(5, "an overlay (the menu, the FPS counter, the start-up screen) is drawn over it"), false;
+    const PresentAspect aspect{host && host->aspect_ratio ? host->aspect_ratio() : 0.0f};
+    const PresentRect rect = present_rect(sw, sh, nullptr, dev.swap_extent.width, dev.swap_extent.height, aspect);
+    if (rect.x || rect.y || rect.w != dev.swap_extent.width || rect.h != dev.swap_extent.height)
+        return pq1_not(6, "bars around the picture"), false;
+    {   // (the set's GPU work done, seen on the CPU: the compute queue then waits for nothing on the graphics one)
+        const auto t0 = std::chrono::steady_clock::now();
+        while (vk_timeline_completed() < present_ready_value) {
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(30)) return pq1_not(7, "the frame's GPU work not done in 30 ms"), false;
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        pq1_waited_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    }
+    pq1_switch_wait(true);
+    if (!pq1_pool[slot]) {
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = dev.present_family;
+        VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        if (vkCreateCommandPool(dev.device, &pi, nullptr, &pq1_pool[slot]) != VK_SUCCESS) {
+            pq1_pool[slot] = VK_NULL_HANDLE;
+            return pq1_not(8, "no command pool of the compute family"), false;
+        }
+        ai.commandPool = pq1_pool[slot], ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(dev.device, &ai, &pq1_cmd[slot]) != VK_SUCCESS) {
+            vkDestroyCommandPool(dev.device, pq1_pool[slot], nullptr);
+            pq1_pool[slot] = VK_NULL_HANDLE;
+            return pq1_not(8, "no command buffer of the compute family"), false;
+        }
+    }
+    VkCommandBuffer c = pq1_cmd[slot];
+    if (vkResetCommandPool(dev.device, pq1_pool[slot], 0) == VK_ERROR_DEVICE_LOST) device_lost();
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(c, &bi) == VK_ERROR_DEVICE_LOST) device_lost();
+    full_barrier(c);   // (the frames the graphics queue wrote, seen done on the timeline: made visible here)
+    // (the window's scaling pass, a compute pass, here; nothing recorded when the picture needs none. BGRA: always made, through
+    // a red/blue-swapped view of the picture, made for this frame slot and let go at the slot's next use, its fence waited for)
+    VkImageView read = view;
+    if (bgra) {
+        if (pq1_swz[slot]) vkDestroyImageView(dev.device, pq1_swz[slot], nullptr), pq1_swz[slot] = VK_NULL_HANDLE;
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = src, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.components = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(dev.device, &vi, nullptr, &pq1_swz[slot]) != VK_SUCCESS) {
+            pq1_swz[slot] = VK_NULL_HANDLE;
+            vkEndCommandBuffer(c);
+            return pq1_not(10, "no red/blue-swapped view of the picture"), false;
+        }
+        read = pq1_swz[slot];
+        framegen_scale_force = true;
+    }
+    const VkImage scaled = framegen_scale(c, read, src, sw, sh, nullptr, rect.w, rect.h, false);
+    framegen_scale_force = false;
+    const VkImage from = scaled ? scaled : (!bgra && sw == rect.w && sh == rect.h) ? src : VK_NULL_HANDLE;
+    if (!from) {   // (a size the copy cannot take and no scaling pass: nothing was recorded)
+        vkEndCommandBuffer(c);
+        return pq1_not(9, "the picture's size is not the window's and the scaling pass is off"), false;
+    }
+    const VkImage dst = dev.swap_images[index];
+    full_barrier(c);
+    image_barrier(c, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy cp{};
+    cp.srcSubresource = cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    cp.extent = {rect.w, rect.h, 1};
+    vkCmdCopyImage(c, from, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+    image_barrier(c, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    if (vkEndCommandBuffer(c) == VK_ERROR_DEVICE_LOST) device_lost();
+    VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    wait.semaphore = f.acquired, wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+    signal.semaphore = dev.swap_rendered[index], signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkCommandBufferSubmitInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    cb.commandBuffer = c;
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &wait;
+    si.commandBufferInfoCount = 1, si.pCommandBufferInfos = &cb;
+    si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = &signal;
+    {
+        std::lock_guard pq(dev.present_queue_mu);
+        const VkResult r = vkQueueSubmit2(dev.present_queue, 1, &si, f.done);
+        if (r == VK_ERROR_DEVICE_LOST) device_lost();
+        if (r != VK_SUCCESS) {   // (nothing submitted: the acquisition's semaphore, the image and the fence are still open)
+            logf("vk: PQ1: the compute queue's submit failed (VkResult %d): off from now", (int)r);
+            pq1_off.store(true, std::memory_order_relaxed);
+            si.commandBufferInfoCount = 0;   // (the same waits and signals on the graphics queue, nothing in it: the image shown
+            std::unique_lock qk(dev.present_mu);   //  as it is once, the slot's fence signalled for its next wait)
+            vkQueueSubmit2(dev.queue, 1, &si, f.done);
+            present_out(index, qk);
+            return true;
+        }
+    }
+    pq0_fence.store((uint64_t)f.done, std::memory_order_relaxed), pq0_kind.store(present_kind.load(), std::memory_order_relaxed);
+    pq0_at.store(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                 std::memory_order_release);
+    pq1_prev_async = true, pq1_prev_fence = f.done;
+    const int64_t n = ++pq1_done;
+    if (n == 1 || n % 3600 == 0)
+        logf("vk: frame generation's copies to the screen on the compute queue: %lld so far; the frames' GPU work waited for %.2f ms "
+             "a copy on average (PQ1)", (long long)n, pq1_waited_ns.load() / 1e6 / (double)n);
+    std::unique_lock qk(dev.present_mu);
+    present_copy_done = f.done;
+    present_out(index, qk);
+    present_copy_done = VK_NULL_HANDLE;
+    return true;
 }
 
 bool present_commit(const PendingPresent& p) {
@@ -7426,6 +7705,24 @@ void replay_thread_main() {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk replay");
     fps_render_thread();   // (the FPS counter's render lane is this thread's)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#ifdef __PROSPERO__
+    // (2026-11-30, RP1) On the console the call above does nothing (win32_posix.c only lowers), so the render thread ran at the
+    // game's threads' priority. In the heavy areas it is the frame's long pole (declogs/15.log: its jobs 27 ms of a 41 ms frame,
+    // the replay of the parts the main thread's signal lets go 17.7 ms of it, the GPU idle 8-13 ms a frame), and a burst of the
+    // game's job threads could hold it. RX_VK_RT_PRIO=<steps> (opt-in; 64 as the pacing thread's PR1) raises it by that many of
+    // the kernel's steps (a lower number is a higher priority, 256 the highest). With HOS_RESERVE_CORE=1 it also has a core kept
+    // from the game's threads (hos_thread.c hos_reserved_cpus; the affinity below)
+    {
+        const int steps = getenv("RX_VK_RT_PRIO") ? std::max(0, atoi(getenv("RX_VK_RT_PRIO"))) : 0;
+        int was = 0;
+        if (steps && scePthreadGetprio && scePthreadSetprio && scePthreadGetprio(pthread_self(), &was) == 0) {
+            const int r = scePthreadSetprio(pthread_self(), std::max(256, was - steps));
+            int now = 0;
+            scePthreadGetprio(pthread_self(), &now);
+            logf("vk: the render thread at priority %d (was %d; %s) (RP1, RX_VK_RT_PRIO)", now, was, r == 0 ? "raised" : "not raised");
+        }
+    }
+#endif
     // (on the core the host keeps free of the game's threads, hos_reserved_cpus: its last physical one)
     // (longshot) Windows: its ideal processor there, and free to go to the other cores of the fastest kind when another
     // program's thread takes it: the game's threads are kept off the core, other programs' are not. Kept to the core alone, a
@@ -8127,7 +8424,11 @@ void fill_replay_table(MkwVkRenderer& t) {
 
 std::atomic<bool> par_active{false};
 std::atomic<int64_t> par_lock_wait_ns{0}, par_locks{0};
-int par_spin = [] { const char* e = getenv("RX_VK_PARLOCK_SPIN"); return e ? std::max(0, atoi(e)) : 4000; }();
+// (2026-12-02, ENV_INIT: read lazily on first use, after main() calls load_longshot_env())
+int par_spin_count() {
+    static const int v = [] { const char* e = getenv("RX_VK_PARLOCK_SPIN"); return e ? std::max(0, atoi(e)) : 4000; }();
+    return v;
+}
 std::recursive_mutex& par_mutex() {
     return par_mu;
 }

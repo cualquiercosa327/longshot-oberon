@@ -398,6 +398,9 @@ inline constinit thread_local bool t_chain_wait = false;
 /// (THREAD, parts) Settled scopes: this thread has waited for what it needs of the recorder itself (a slot's own part, a
 /// recording's submit) or needs none (the presenter thread): its waits and the queue's lock do not wait for every part
 inline constinit thread_local int t_settled = 0;
+/// (2026-12-02, DEAD_SAFE_PACE) Destroy scope for resources guaranteed GPU-completed (dead.value <= completed)
+/// or never bound (kept_ready pipelines): their vkDestroy*/vmaDestroy* need not stall-drain the recorder thread
+inline constinit thread_local int t_dead_safe = 0;
 struct Recorder;
 /// (THREAD) the ring, while this thread holds replay_mu; null otherwise
 inline constinit thread_local Recorder* t_prod = nullptr;
@@ -722,7 +725,8 @@ inline void Recorder::main() {
 inline bool Recorder::idle(uint64_t r, uint64_t& seen, uint64_t& last_log) {
     const uint64_t t0 = now_ns();
     // (fixed, or adaptive from the top; parts: a batch comes at a part's end, the gaps between are a part's translation: short)
-    if (!spin_limit) spin_limit = parts ? kPartsSpin : g_idle_wait ? kSpinLo : g_spin_ns ? g_spin_ns : kSpinHi;
+    // (2026-12-02, RC1: honor RX_VK_RECORDER_SPIN_US in parts mode too so PS5 can avoid short <200 us sleeps)
+    if (!spin_limit) spin_limit = g_spin_ns ? g_spin_ns : parts ? kPartsSpin : g_idle_wait ? kSpinLo : kSpinHi;
     for (uint32_t i = 0;; i++) {
         if ((seen = W.load(std::memory_order_acquire)) != r || stop_req.load(std::memory_order_acquire)) {
             spin_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
@@ -952,6 +956,9 @@ inline void boundary_parts(Bound k) {
     if (parts_unordered(k)) return;
     if (t_own_slot && own_slot_call(k)) return;   // (a slot's own resets: its part waited for, OwnSlot)
     if (t_settled && (k == B_vkQueuePresentKHR || k == B_vkAcquireNextImageKHR)) return;   // (the presenter: its copy's fence waited)
+    if (t_dead_safe && (k == B_vkDestroyImageView || k == B_vkDestroyImage || k == B_vkDestroyBuffer ||
+                        k == B_vkDestroyPipeline || k == B_vkFreeMemory || k == B_vmaDestroyImage || k == B_vmaDestroyBuffer))
+        return;
     if (Recorder* g = t_prod) g->wait_idle(k);
     else g_rec.foreign_wait(k);
 }
@@ -1016,6 +1023,12 @@ struct Settled {
     ~Settled() { t_settled--; }
     Settled(const Settled&) = delete;
     Settled& operator=(const Settled&) = delete;
+};
+struct DeadSafe {
+    DeadSafe() { t_dead_safe++; }
+    ~DeadSafe() { t_dead_safe--; }
+    DeadSafe(const DeadSafe&) = delete;
+    DeadSafe& operator=(const DeadSafe&) = delete;
 };
 /// (THREAD) whether a part's end and submit go to the recorder (post_part): RX_VK_RECORDER_PARTS, with the recorder the mode
 inline bool parts_wanted() { return g_mode.load(std::memory_order_relaxed) == THREAD && g_parts.load(std::memory_order_relaxed); }

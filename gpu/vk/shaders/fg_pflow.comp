@@ -1,0 +1,70 @@
+#version 450
+// (FP1, the built-in frame generation's motion search, coarse to fine, vk_framegen.cpp pyr_flow) one level of the luma
+// pyramid: a vector per 2x2 of its texels, from the last frame (la) to the new one (lb), by the sum of absolute
+// differences over the 8x8 texels around them. The coarsest level searches +-radius around no motion and around the
+// camera's turn as the game reports it (cam, in full-size pixels; its four signs: which way the picture moves for a turn
+// is not assumed); each finer level searches +-radius around the coarser level's vector there (prior) and tries no motion
+// as well, so what stands still stays still. The finest level refines to a fraction of a texel (a parabola through the
+// costs around the best). Vectors are stored in full-size pixels (scale: one texel of this level), as fg_synth.comp reads them
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D la;
+layout(binding = 1) uniform sampler2D lb;
+layout(binding = 2) uniform sampler2D prior;
+layout(binding = 3, rgba16f) uniform writeonly image2D flow;
+layout(push_constant) uniform P { vec2 cam; float scale; int radius; int coarsest; int subpixel; float smoothing; } pc;
+float pa[64];
+ivec2 lm;
+float sad_at(ivec2 c, ivec2 d) {
+    float s = 0.0;
+    for (int i = 0; i < 64; i++)
+        s += abs(pa[i] - texelFetch(lb, clamp(c + ivec2(i % 8 - 4, i / 8 - 4) + d, ivec2(0), lm), 0).r);
+    return s;
+}
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 fs = imageSize(flow);
+    if (any(greaterThanEqual(g, fs))) return;
+    lm = textureSize(la, 0) - 1;
+    const ivec2 c = g * 2 + 1;
+    for (int i = 0; i < 64; i++) pa[i] = texelFetch(la, clamp(c + ivec2(i % 8 - 4, i / 8 - 4), ivec2(0), lm), 0).r;
+    vec2 cand[5];
+    int n = 1;
+    if (pc.coarsest != 0) {
+        const vec2 k = pc.cam / pc.scale;
+        cand[0] = vec2(0.0);
+        if (dot(k, k) > 0.25) {
+            cand[1] = k, cand[2] = -k, cand[3] = vec2(k.x, -k.y), cand[4] = vec2(-k.x, k.y);
+            n = 5;
+        }
+    } else {
+        cand[0] = textureLod(prior, (vec2(g) + 0.5) / vec2(fs), 0.0).xy / pc.scale;
+        cand[1] = vec2(0.0);
+        n = 2;
+    }
+    float best = 1e9;
+    ivec2 bv = ivec2(0);
+    for (int k = 0; k < n; k++) {
+        const ivec2 cc = ivec2(round(cand[k]));
+        const int r = (pc.coarsest == 0 && k == 1) ? 0 : pc.radius;   // (finer levels: no motion as a single try)
+        for (int dy = -r; dy <= r; dy++)
+            for (int dx = -r; dx <= r; dx++) {
+                const ivec2 d = cc + ivec2(dx, dy);
+                // (a vector must earn its length: flat haze and sky match anywhere, and any one chosen there swims; and
+                // (FP2) its way from the start it was searched around: on a repeating pattern (stairs, a fence, tiles) a
+                // vector one period off matches nearly as well, and neighbours that took different periods tore the edges)
+                const float cost = sad_at(c, d) + pc.smoothing * float(abs(dx) + abs(dy)) + 0.12 * float(abs(d.x) + abs(d.y)) +
+                                   (d != ivec2(0) ? 0.6 : 0.0);
+                if (cost < best) best = cost, bv = d;
+            }
+    }
+    vec2 v = vec2(bv);
+    if (pc.subpixel != 0 && bv != ivec2(0)) {
+        const float c0 = sad_at(c, bv);
+        const float xm = sad_at(c, bv - ivec2(1, 0)), xp = sad_at(c, bv + ivec2(1, 0));
+        const float ym = sad_at(c, bv - ivec2(0, 1)), yp = sad_at(c, bv + ivec2(0, 1));
+        const float ax = xm - 2.0 * c0 + xp, ay = ym - 2.0 * c0 + yp;
+        if (ax > 1e-4) v.x += clamp(0.5 * (xm - xp) / ax, -0.5, 0.5);
+        if (ay > 1e-4) v.y += clamp(0.5 * (ym - yp) / ay, -0.5, 0.5);
+    }
+    imageStore(flow, g, vec4(v * pc.scale, best / 64.0, 1.0));
+}

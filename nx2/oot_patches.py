@@ -1251,12 +1251,40 @@ PG_SITES = [
          "    if (!c->x[23]) { hos_oot_proc_guard(1); goto L_800fa10c; }   %s\n"),
         ("L_800fa16c:;\n", "    if (!c->x[23]) { hos_oot_proc_guard(2); goto L_800fa10c; }   %s\n"),
         ("L_800fa198:;\n", "    if (!c->x[23]) { hos_oot_proc_guard(3); goto L_800fa10c; }   %s\n"),
+        # (2026-12-02, PG1b: declogs/34.log BaseProcExecutor SIGSEGV reading null+0x108 at L_800fa270; skips to existing null branch L_800fa3d8)
+        ("    c->x[8] = recomp_load64(c,(c->x[8] + c->x[9]));\n",
+         "    if (!c->x[8]) { hos_oot_proc_guard(6); goto L_800fa3d8; }   %s\n"),
     ]),
     ("void f_800fb340(Ctx *__restrict A64_NOESC c) {\n", [
         ("L_800fc0ac:;\n    c->x[22]=recomp_load64(c,c->x[24] + 0);\n",
          "    if (!c->x[22]) { hos_oot_proc_guard(4); goto L_800fc0a0; }   %s\n"),
         ("    if (!c->x[22]) { hos_oot_proc_guard(4); goto L_800fc0a0; }   " + "/* (nx2/oot_patches.py PG1) */" + "\n    c->x[19]=recomp_load64(c,c->x[22] + 208);\n",
          "    if (!c->x[19]) { hos_oot_proc_guard(5); goto L_800fc0a0; }   %s\n"),
+        # (2026-12-03, PG1c: sibling ObjArray freelist pop null deref guard, matching f_83226b50 / declogs/101.log)
+        ("L_800fc4f0:;\n",
+         "    if (!c->x[24]) { hos_oot_proc_guard(12); goto L_800fc5c8; }   %s\n"),
+    ]),
+    # (2026-12-02, PG1b: declogs/50.log + 52/56.log Resource Control SIGSEGV reading null vtable + 0x10 during save/area load)
+    ("void f_836e4b00(Ctx *__restrict A64_NOESC c) {\n", [
+        ("    c->x[8]=recomp_load64(c,c->x[2] + 0);\n    c->x[11]=g_module_base + 0x836e4000ULL + (int64_t)23027712;\n",
+         "    if (!c->x[8]) { hos_oot_proc_guard(7); goto L_836e4c18; }   %s\n"),
+        ("    c->x[10]=recomp_load64(c,c->x[2] + 0);\n    c->x[11]=g_module_base + 0x836e4000ULL + (int64_t)23027712;\n",
+         "    if (!c->x[10]) { hos_oot_proc_guard(8); goto L_836e4b2c; }   %s\n"),
+    ]),
+    # (2026-12-03, PG1c: declogs/101.log BaseProcExecutor SIGSEGV writing null+0x10 in f_83226b50 under f_800f9cb0,
+    #  plus its sibling ObjArray freelist pops in f_83228c90 and f_800fad00: the inlined pop checked node == 0 only to
+    #  skip advancing free_list_head, then fell through and wrote through the null node under HOS_VCORES=0 concurrency)
+    ("void f_83226b50(Ctx *__restrict A64_NOESC c) {\n", [
+        ("L_83226ba4:;\n",
+         "    if (!c->x[22]) { hos_oot_proc_guard(9); c->x[20] = c->x[21]; goto L_83226c90; }   %s\n"),
+    ]),
+    ("void f_83228c90(Ctx *__restrict A64_NOESC c) {\n", [
+        ("L_83228e68:;\n",
+         "    if (!c->x[27]) { hos_oot_proc_guard(10); c->x[20] = 0; goto L_83228f80; }   %s\n"),
+    ]),
+    ("void f_800fad00(Ctx *__restrict A64_NOESC c) {\n", [
+        ("L_800fad9c:;\n",
+         "    if (!c->x[27]) { hos_oot_proc_guard(11); goto L_800fae68; }   %s\n"),
     ]),
 ]
 
@@ -1282,6 +1310,57 @@ def patch_proc_guard(s):
         s = s[:start] + body + s[end:]
     if found and PG_DECL not in s:
         s = s.replace('#include "a64.h"\n', '#include "a64.h"\n' + PG_DECL, 1)
+    return s, found
+
+
+# (2026-12-03, HK1) Independent opt-in handheld LOD / foliage / volumetric-fog env switches on Docked (HOS_HANDHELD=0):
+# - HOS_HANDHELD_LOD=1: f_831f3200 (code_040.c) takes Handheld LodStartDistCoefForHandheld + 720p LOD ref height + 0.667/1.333 scales
+# - HOS_HANDHELD_FOLIAGE=1: f_82c02a80 (code_036.c) + f_80587c80 (code_hot_6.c) take HandheldAggressive foliage / LowTree(Impostor) / undergrowth LOD
+# - HOS_HANDHELD_FOG=1: f_80491580 (code_002.c) selects VolumeFogResScaleHandheld (0x118c) instead of Docked (0x1180)
+# Resolution, NVN swapchain, HUD, and FSR 3.1 Frame Generation remain 100% Docked (host/nn_applet.c).
+HK_DECL = "extern int hos_handheld_lod(void);\nextern int hos_handheld_foliage(void);\nextern int hos_handheld_fog(void);\n"
+HK_MARK = "/* (nx2/oot_patches.py HK1) */"
+HK_SITES = (
+    ("void f_831f3200(Ctx *__restrict A64_NOESC c) {", (
+        ("    c->x[8]=recomp_load64(c,c->x[8] + 0);\n    c->x[8]=recomp_load32(c,c->x[8] + 32);\n    A64_MARK((c->x[20] + (uint64_t)(int64_t)(3464)), 1932);\n",
+         "    if (hos_handheld_lod()) c->x[8] = 0;   %s\n"),
+    )),
+    ("void f_82c02a80(Ctx *__restrict A64_NOESC c) {", (
+        ("    c->x[10]=recomp_load64(c,c->x[10] + 0);\n    c->x[10]=recomp_load32(c,c->x[10] + 32);\n",
+         "    if (hos_handheld_foliage()) c->x[10] = 0;   %s\n"),
+    )),
+    ("void f_80587c80(Ctx *__restrict A64_NOESC c) {", (
+        ("    c->x[8]=recomp_load64(c,c->x[8] + 3584);\n    c->x[8]=recomp_load64(c,c->x[8] + 0);\n    c->x[8]=recomp_load32(c,c->x[8] + 32);\n",
+         "    if (hos_handheld_foliage()) c->x[8] = 0;   %s\n"),
+    )),
+    ("void f_80491580(Ctx *__restrict A64_NOESC c) {", (
+        ("    c->x[8]=recomp_load64(c,c->x[8] + 3584);\n    { { uint64_t _v=recomp_load32(c,(c->x[19]+4468ULL)); a64_vset64(c->vreg[0],_v); } }\n    c->x[8]=recomp_load64(c,c->x[8] + 0);\n    c->x[8]=recomp_load32(c,c->x[8] + 32);\n",
+         "    if (hos_handheld_fog()) c->x[8] = 0;   %s\n"),
+    )),
+)
+
+
+def patch_handheld_knobs(s):
+    """HK1's per-subsystem handheld overrides: (s, matched count out of 4)."""
+    found = 0
+    for head, places in HK_SITES:
+        at = _function(s, head)
+        if at is None:
+            continue
+        start, end = at
+        body = s[start:end]
+        for old, inject in places:
+            line = inject % HK_MARK
+            if old + line in body:
+                found += 1
+                continue
+            if body.count(old) != 1:
+                continue
+            body = body.replace(old, old + line, 1)
+            found += 1
+        s = s[:start] + body + s[end:]
+    if found and HK_DECL not in s:
+        s = s.replace('#include "a64.h"\n', '#include "a64.h"\n' + HK_DECL, 1)
     return s, found
 
 
@@ -1479,6 +1558,11 @@ def patch_file(s, name, protect_hearts=False):
     if guard != out:
         lines.append("oot_patches: null guards in the actor jobs' loops (PG1) in " + name)
     out = guard
+    hk, found = patch_handheld_knobs(out)   # (HK1)
+    counts["handheld knobs"] += found
+    if hk != out:
+        lines.append("oot_patches: per-subsystem handheld LOD/foliage/fog env switches (HK1) in " + name)
+    out = hk
     return out, counts, lines
 
 
@@ -1518,8 +1602,10 @@ def report(paths, counts, protect_hearts=False):
         print("oot_patches: WARNING: the light records' frame-stamp test was found %d times, not once" % total["light stamp"])
     if total["texture compaction"] != 1:   # (longshot #1478: without it HOS_TEX_COMPACT_MS does nothing: the game compacts at every frame)
         print("oot_patches: WARNING: the texture heap's compaction request was found %d times, not once" % total["texture compaction"])
-    if total["proc guards"] != 5:   # (PG1: without them a null entry in those loops crashes, as in 66.log and 69.log)
-        print("oot_patches: WARNING: the actor jobs' null guards were found at %d of 5 places" % total["proc guards"])
+    if total["proc guards"] != 12:   # (PG1/PG1b/PG1c: without them a null entry/freelist pop crashes, as in 66/69.log and declogs/34/50/101.log)
+        print("oot_patches: WARNING: the actor jobs' null guards were found at %d of 12 places" % total["proc guards"])
+    if total["handheld knobs"] != 4:   # (HK1: HOS_HANDHELD_LOD / HOS_HANDHELD_FOLIAGE / HOS_HANDHELD_FOG)
+        print("oot_patches: WARNING: the handheld LOD/foliage/fog env switches were found at %d of 4 places" % total["handheld knobs"])
     if total["job barrier waits"] != len(BARRIER_SITES):   # (longshot #1662: without them the job barriers sleep 20 us, as before)
         print("oot_patches: WARNING: the job barriers were found in %d of %d functions"
               % (total["job barrier waits"], len(BARRIER_SITES)))
@@ -1684,6 +1770,29 @@ def apply_output_size(gen, required=False):
             whole_write.write_whole(path, out, newline="")
             print("\n".join(lines))
     check_output_size(found, required)
+
+
+def touches(text):
+    """(longshot #1576, LF1: nx2/guest_locals.py) Whether the edits here would change this text: one lifted function, written with
+    its registers and flags in the context, which is the text the patches find their places in and the context the host code
+    they call reads. Such a function is left that way by the lift; the rest get locals. Asked of every function as it is
+    written, so no list of patched functions is kept by hand"""
+    text = '#include "a64.h"' + "\n" + text   # (as a file of its own: some edits want the line their declaration goes under)
+    return patch_file(text, "", True)[0] != text or output_size_file(text, "")[0] != text
+
+
+# (a function by its own head, a label, a hex address; not a function merely called: "f_80522050(c)" names the callee,
+# and the call's place is its return address, which is named too)
+_ADDRESS = re.compile(r"(?:void f_|L_|0x)(8[0-9a-fA-F]{7})(?![0-9a-fA-F])")
+
+
+def mentioned_addresses():
+    """(longshot #1576, LF1: nx2/guest_locals.py) Every guest code address this file names: a function's head (void f_8...), a
+    label (L_8...), a hex address (a call's return address 0x8...ULL, the tables of sites, an entry given as a number). An
+    edit here pins its place by such an address, so a function that holds one is a function an edit may change: the lift
+    leaves each such function as the edits expect it. An address named for another reason costs one function its locals"""
+    with open(os.path.abspath(__file__[:-1] if __file__.endswith(".pyc") else __file__), encoding="utf-8") as f:
+        return {int(a, 16) for a in _ADDRESS.findall(f.read())}
 
 
 if __name__ == "__main__":

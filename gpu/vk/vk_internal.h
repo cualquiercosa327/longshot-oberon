@@ -233,6 +233,7 @@ void memory_sync();                                   // (at each submit: pools 
 extern std::atomic<int64_t> memsync_lock_wait_ns;     // (longshot, diagnostics: time memory_sync waited for its two locks; the slow-submit line)
 extern std::atomic<int64_t> memsync_part_ns[3];       // (longshot, diagnostics: submit_memory_work's memory_sync, memory_take_capture, memory_collect_written)
 BufferRef gpu_buffer(uint64_t gpu, uint64_t size);   // (empty when no pool holds the range)
+BufferRef gpu_buffer_if_imported(uint64_t gpu, uint64_t size);   // (2026-12-02, ASTC_NO_IMPORT: already-imported pools only, never imports)
 /// A range as a binding of the replay sees it: the pool's VRAM mirror when it has one (vk_memory.cpp), else the
 /// imported pool. written: the GPU may write it (copied back to guest memory at the submission's end).
 BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written);
@@ -275,7 +276,7 @@ void checkpoint_mark(VkCommandBuffer cmd, uint64_t key, char kind);
 extern std::atomic<bool> par_active;
 extern std::atomic<int64_t> par_lock_wait_ns, par_locks;   // (contention: the time threads waited for it)
 std::recursive_mutex& par_mutex();
-extern int par_spin;   // (RX_VK_PARLOCK_SPIN: tries before ParLock sleeps; default 4000, 0: none)
+int par_spin_count();   // (RX_VK_PARLOCK_SPIN: tries before ParLock sleeps; default 4000, 0: none; read lazily after load_longshot_env)
 int64_t par_now_ns();
 struct ParLock {
     bool on;
@@ -287,7 +288,7 @@ struct ParLock {
         // (HeyListen TICK-052/054, RX_VK_PARLOCK_SPIN: the lock is held well under a microsecond a taking, and a taker that
         // slept in the kernel woke many microseconds later. On the PS5 that sleep is a system call each way: with 4 recorders
         // the threads waited 3-10 ms a command buffer (klog_vk_parralel_4). Spin first, then sleep)
-        for (int i = par_spin; i > 0; i--) {
+        for (int i = par_spin_count(); i > 0; i--) {
             __builtin_ia32_pause();
             if (par_mutex().try_lock()) {
                 par_lock_wait_ns.fetch_add(par_now_ns() - t0, std::memory_order_relaxed);
@@ -642,7 +643,8 @@ inline int64_t prof_now() {
 // one around it. What is slow and rare inside (a program or pipeline made, a texture created or uploaded, a wait) is timed
 // by PROF / PROF_EXACT and counted once as it is, sampled draw or not: the PROF_HOT scopes around it weigh only the rest.
 // Every scope timed (prof_full): RX_VK_PROF_ALL=1, RX_VK_SLOW_LOG, and while RX_VK_BENCH replays its frame.
-inline std::atomic<int> prof_full{env_on("RX_VK_PROF_ALL") || getenv("RX_VK_SLOW_LOG") ? 1 : 0};
+// (2026-12-02, ENV_INIT: env switches read lazily on first prof_pick(), after main() calls load_longshot_env())
+inline std::atomic<int> prof_full{0};
 struct ProfThread {
     uint32_t rng;    // (xorshift32, seeded at the thread's first pick)
     int open, k;     // (the PROF_HOT scopes open, and the outermost one's weight: 0 not timed)
@@ -668,7 +670,8 @@ inline uint32_t prof_seed() {
     return (uint32_t)((z ^ z >> 31) >> 32) | 1u;
 }
 inline int prof_pick(ProfThread& t) {   // (the weight: 8 one time in eight, else 0; 1 when every scope is timed)
-    if (prof_full.load(std::memory_order_relaxed)) return 1;
+    static const bool env_full = env_on("RX_VK_PROF_ALL") || getenv("RX_VK_SLOW_LOG");
+    if (env_full || prof_full.load(std::memory_order_relaxed)) return 1;
     if (!t.rng) t.rng = prof_seed();
     t.rng ^= t.rng << 13, t.rng ^= t.rng >> 17, t.rng ^= t.rng << 5;
     return t.rng >> 29 ? 0 : 8;   // (the top bits: xorshift's low ones are its weakest)

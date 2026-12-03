@@ -32,6 +32,8 @@ bool temporal_wanted();       // (temporal_mode() != GAME)
 bool temporal_off();
 /// DLAA or FSR's native anti-aliasing: the 3D drawn at full scale, whatever the Render resolution row says
 bool temporal_full_scale();
+/// (LB2) The render width the last upscale drew from, of its output's, in 1/10000 (whole percents); 0 before the first
+int temporal_render_share();
 
 /// A draw into a scene-sized target (colour target 0 and the depth target), with the vertex stage's uniform buffer 3 at
 /// `camera` (its size): the camera of the frame, when that buffer holds one
@@ -57,6 +59,27 @@ struct SkinnedDraw {
     uint64_t program = 0;
 };
 void temporal_note_skinned_draw(const SkinnedDraw& k);
+/// (2026-12-02, ACT6) A 0-bone rigid indexed triangle draw into a scene-sized target (held rocks/pots, crates, doors,
+/// moving platforms): tracked separately from s.skins, static scenery filtered out bit-for-bit on the CPU, and only
+/// moving rigid objects emit actor motion draws with dlss_actor::kRigid.
+void temporal_note_rigid_draw(const SkinnedDraw& k);
+
+/// (2026-12-03, LENS_FG1) Snapshots the scene target immediately before and after OoT's Lens of Truth eye pass
+/// (0xd547af983903a518) so temporal_upscale can stamp zero motion and near-plane depth on the purple eye ring &
+/// bright sparkles (fixing both upscaler shimmer and FSR 3.1 FG jumping/double-ring ghosts). Zero cost when unequipped.
+bool temporal_lens_wanted();
+bool temporal_lens_before(VkCommandBuffer cmd, Texture* color0, uint32_t level, uint32_t layer);
+void temporal_lens_after(VkCommandBuffer cmd, Texture* color0, uint32_t level, uint32_t layer);
+/// (2026-12-03, FX1/FX1c, RX_VK_FG_FX=1: off by default) Frame generation's additive effects: vk_draw.cpp calls temporal_fx_draw
+/// for each additive effect draw into the scene (effect true) and, while a run of them is open (temporal_fx_run_open), for the
+/// next other draw (effect false): the run's scene before and after are compared (shaders/fx_mask.comp), each run judged
+/// alone. end_pass_fn ends the open render pass first (vk_draw.cpp's). temporal_fx_mask hands this frame's mask (render size,
+/// R8) to vk_framegen.cpp
+bool temporal_fx_wanted();
+bool temporal_fx_run_open();
+void temporal_fx_draw(VkCommandBuffer cmd, Texture* color0, uint32_t level, uint32_t layer, bool effect, uint64_t prog, int count,
+                      int instances, bool indexed, void (*end_pass_fn)(VkCommandBuffer));
+VkImage temporal_fx_mask(uint32_t* w, uint32_t* h);   // (this frame's, or VK_NULL_HANDLE)
 
 /// A gameplay upscale's dispatch (program `key`; vk_draw.cpp's temporal_stand_in finds them: the 4/3 network fd029a317a9a4b94
 /// at the game's usual 3/4, the same-size pass 9dc98871eb7fc101 at full size, and one network of its own for each other

@@ -1151,6 +1151,38 @@ NV(nvnSyncWait) {
                             (unsigned long long)rx_nvn_fence(), (unsigned long long)rx_nvn_replayed());
     if (!s->fenced) { RET(NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED); return; }
     if (s->fenced == 1 && s->fence > rx_nvn_fence()) held_flush();   /* (a wait flushes what it waits for) */
+    {   /* (2026-11-30, FA2, an experiment: HOS_NVN_FENCE_EARLY=1, with the render thread only) OoT's main thread waits once a frame
+           for the fence of the frame before's present and signals its next frame only after it (vk_replay.cpp's frame overlap
+           note), so the render thread got frame N only once the GPU had finished N-1: in a heavy area (declogs 10/11: ~3,300
+           draws) the replay sat 13-17 ms idle a frame, the presents waited 11-17 ms for the main thread's signal, and the game ran
+           at 25-29. With the capture on, the replay and the GPU read what each submit captured, not the game's memory as it is
+           later; and the reads of GPU results keep their own waits. Here the main thread's wait is answered once the replay has
+           recorded past the fence (the CPU's side), within the wait's own timeout and 50 ms at most; else as before */
+        static int fa2 = -1;
+        if (fa2 < 0) fa2 = env_on("HOS_NVN_FENCE_EARLY") && rx_option(HOS_OPT_RENDER_THREAD, 0) > 0;
+        if (fa2 && !strcmp(hos_thread_name(hos_self()), "sead::MainThread")) {
+            static volatile LONG told, early, late;
+            if (told < 12) {
+                InterlockedIncrement(&told);
+                hos_log("nvn: FA2: the main thread's wait for fence %llu (lr %#llx, timeout %llu ns): replayed %llu, latest %llu",
+                        (unsigned long long)s->fence, (unsigned long long)c->x[30], (unsigned long long)U64(1),
+                        (unsigned long long)rx_nvn_replayed(), (unsigned long long)rx_nvn_fence());
+            }
+            const uint64_t limit = U64(1) < 50000000ull ? U64(1) : 50000000ull;
+            const int64_t t0 = hos_now_ns();
+            for (int spin = 0; rx_nvn_replayed() < s->fence && (uint64_t)(hos_now_ns() - t0) < limit; spin++)
+                if (spin < 64) SwitchToThread(); else Sleep(1);
+            if (rx_nvn_replayed() >= s->fence) {
+                const LONG n = InterlockedIncrement(&early);
+                if (n == 1 || n % 3000 == 0)
+                    hos_log("nvn: FA2: the main thread let on at the replay of its fence: %ld so far, %ld waited for the GPU",
+                            (long)n, (long)late);
+                RET(NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+                return;
+            }
+            InterlockedIncrement(&late);
+        }
+    }
     if (rx_nvn_wait(s->fence, 0)) { RET(NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED); return; }
     static int block = -1;   /* HOS_NVN_SYNC_BLOCK=1 (experiment): a poll waits for the GPU */
     if (block < 0) block = env_on("HOS_NVN_SYNC_BLOCK");

@@ -116,6 +116,32 @@ static int handheld(void) {
     if (v < 0) v = getenv("HOS_HANDHELD") ? atoi(getenv("HOS_HANDHELD")) != 0 : ini_option("handheld_profile", 0) != 0;
     return v;
 }
+/* (2026-12-03, HK1: HOS_HANDHELD_LOD / HOS_HANDHELD_FOLIAGE / HOS_HANDHELD_FOG) Independent opt-in env switches
+   allowing Docked profile (HOS_HANDHELD=0) to adopt Switch 2 Handheld's 3 LOD / foliage / volumetric-fog savings
+   without changing display resolution, NVN swapchain crop, HUD, or FSR 3.1 Frame Generation (nx2/oot_patches.py). */
+static int handheld_knob_env(int *slot, const char *name, const char *desc) {
+    int v = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        const char *e = getenv(name);
+        v = (e && atoi(e) != 0) ? 1 : 0;
+        int expected = -1;
+        if (__atomic_compare_exchange_n(slot, &expected, v, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE) && v)
+            hos_log("oe: %s=1 (%s)", name, desc);
+    }
+    return v;
+}
+int hos_handheld_lod(void) {
+    static int v = -1;
+    return handheld_knob_env(&v, "HOS_HANDHELD_LOD", "Handheld LodStartDistCoefForHandheld + LOD scales active");
+}
+int hos_handheld_foliage(void) {
+    static int v = -1;
+    return handheld_knob_env(&v, "HOS_HANDHELD_FOLIAGE", "HandheldAggressive foliage / LowTree impostor / undergrowth LOD active");
+}
+int hos_handheld_fog(void) {
+    static int v = -1;
+    return handheld_knob_env(&v, "HOS_HANDHELD_FOG", "Handheld VolumeFogResScaleHandheld active");
+}
 /* (longshot) The Insert menu's Output resolution (output_res=, HOS_OUTPUT_RES over it), docked only: a size, "<width>x<height>",
    each side a multiple of 8 (rounded down to one), at least 640 x 360, at most 5120 x 2880's pixels (the largest the render
    targets' pool, hos_rt_pool_size, was played at) and between 5:4 and 48:9 in shape (host/hos_main.c's screen shapes); anything

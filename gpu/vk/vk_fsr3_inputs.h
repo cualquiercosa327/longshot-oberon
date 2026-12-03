@@ -30,6 +30,8 @@ struct Frame {
     VkImageView color = VK_NULL_HANDLE;    ///< RGBA16F: the network's input as it samples it, 0..1
     VkImageView depth = VK_NULL_HANDLE;    ///< R32F, reversed (fsr3_math.h Camera::flip_depth)
     VkImageView motion = VK_NULL_HANDLE;   ///< RG16F, render pixels toward the frame before, x right and y down, no jitter
+    VkImage depth_image = VK_NULL_HANDLE;  ///< (GM1) the images of depth and motion, for the frame generation dumps (GENERAL)
+    VkImage motion_image = VK_NULL_HANDLE;
     uint32_t width = 0, height = 0;
     float jitter[2]{};                      ///< this frame's, in render pixels as FSR takes it (x right, y down)
     fsr3_math::Camera camera;
@@ -38,8 +40,9 @@ struct Frame {
     uint64_t frame = 0;                     ///< texture_frame_no() when prepared
 };
 
-/// FSR 3.1 is asked for at all: its upscaler (the Upscaler row) or its frame interpolation (the Frame generation row). The
-/// scene's camera is kept only then
+/// FSR 3.1 is asked for at all: its upscaler (the Upscaler row) or its frame interpolation (the Frame generation row), or
+/// (GM1) the renderer's own frame interpolation uses the scene's motion (RX_VK_FG_GAMEMV) or dumps it (RX_VK_FG_DUMP) while
+/// frame generation is on. The scene's camera is kept only then
 bool wanted();
 
 /// Matching scene/network formats for the independent input path. RGBA16F is limited to
@@ -64,6 +67,27 @@ bool prepare(VkCommandBuffer cmd, Texture* in, VkImageView in_view, Frame& out);
 /// The frame prepare made last, for frame interpolation at the present, once: false when none was made since the last take
 /// (or it is older than the frame before), so a present never interpolates with another frame's depth and motion
 bool take(Frame& out);
+
+/// (GM2, upstream #1102's take_motion) The temporal chain's motion for this frame (the camera's with the skinned draws' own
+/// drawn over it: vk_temporal.cpp actor_motion), copied over the camera's alone that prepare made at this dispatch, so take
+/// gives frame interpolation the motion of what moves by itself too. width x height: the render size, the motion image's
+/// part at its top left. False (nothing copied) unless this frame's inputs were made here at that size with a frame before
+bool take_motion(VkCommandBuffer cmd, VkImage motion, uint32_t width, uint32_t height);
+/// (2026-12-02, FSR3_INP1) True when AMD FSR 3.1 runs on the temporal chain (so temporal_upscale already produces reversed
+/// depth + camera/actor motion at rw x rh) and fsr3_inputs should borrow those images directly instead of allocating its own
+/// 27.5 MB trio, running a duplicate fsr3_prep.comp, and copying motion via take_motion. RX_VK_FSR3_SHARE_INPUTS=0 reverts.
+bool share_with_temporal();
+/// (2026-12-02, FSR3_INP1) Publishes the temporal chain's already-prepared reversed depth and actor-tracked motion for this
+/// frame directly to fsr3_inputs::take().
+void publish_temporal(VkImageView color, VkImageView depth, VkImage depth_image, VkImageView motion, VkImage motion_image,
+                      uint32_t width, uint32_t height, const float jitter[2], const fsr3_math::Camera& camera, bool reset,
+                      uint64_t frame);
+/// How many frames take_motion gave the chain's motion to (for the frame generation's log lines)
+uint64_t motions_taken();
+/// (GM1) The renderer's own frame interpolation asks for these inputs (RX_VK_FG_GAMEMV or RX_VK_FG_DUMP with frame generation on)
+bool fg_wanted();
+/// (GM2) And with the chain's motion (the skinned draws' own: Link, the others) over the camera's: RX_VK_FG_CHAINMV=1
+bool fg_chain_wanted();
 
 /// FSR 3.1's upscaler drew this frame, rw x rh into dw x dh: the host's jitter follows FSR (jitter_size)
 void upscaled(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh);

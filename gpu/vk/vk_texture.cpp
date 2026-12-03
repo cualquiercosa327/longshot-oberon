@@ -73,6 +73,7 @@
 #include "page_marks.h"   // (vw_ever: invalidate_quick)
 #include "dead_targets.h"
 #include "host_shaders/block_linear_unswizzle_2d_comp_spv.h"
+#include "shaders/block_linear_unswizzle_bc_comp_spv.h"   // (2026-12-02, GPU_UNSWIZZLE_BC)
 #ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
 #include "longshot_env.h"
 #endif
@@ -86,6 +87,7 @@ extern "C" int hos_ps5_unit_data(uintptr_t addr);
 extern "C" uint64_t hos_ps5_direct_room(void);   // (host/ps5/win32_ps5.c: the title's free direct memory in all)
 extern "C" int hos_ps5_mem_emergency(void);     // (host/ps5/win32_ps5.c: the memory guard's emergency)
 extern "C" int hos_oot_menu_open(void);         // (host/oot_menu.c, MN1: the game's pause or panel menu is up)
+extern "C" int hos_oot_menu_pages(void);        // (host/oot_menu.c, MC1: that, or a page opened from it: the save files' lists)
 #endif
 
 namespace mkwvk {
@@ -97,6 +99,14 @@ namespace mkwvk {
 // and evict_textures makes it again at its own size once more than the reserve and a quarter is free.
 uint64_t ps5_tex_reserve() {   // (vk_vma.cpp asks too)
     static const uint64_t v = (uint64_t)(getenv("HOS_PS5_TEX_RESERVE_MB") ? atoi(getenv("HOS_PS5_TEX_RESERVE_MB")) : 1024) << 20;
+    return v;
+}
+// (2026-11-29, BE1, after yuzu's collector: a free band kept, the least used let go toward it in the background, gently) The
+// band over the reserve: RX_VK_EVICT_BAND_MB (256; 0: off). Under reserve + band, evict_textures lets go of uploaded
+// textures unused for a while, a few a pass (BE1), and the cap of new aux maps starts (AC1, astc cap below): so new textures
+// rarely meet the reserve itself, where every new one was made at 128 texels (lsfg11.log: 6400 in 8500 presents)
+uint64_t ps5_evict_band() {
+    static const uint64_t v = (uint64_t)(getenv("RX_VK_EVICT_BAND_MB") ? std::max(0, atoi(getenv("RX_VK_EVICT_BAND_MB"))) : 256) << 20;
     return v;
 }
 static std::atomic<uint64_t> ps5_pressed_n{0}, ps5_restored_n{0};
@@ -120,6 +130,26 @@ static std::atomic<uint64_t> tp_last_small{0};   // (TP5: the frame a texture wa
 static std::mutex tp_mu;
 static std::unordered_map<uint64_t, uint64_t> tp_remaking;   // gpu address -> guest size
 #endif
+// (2026-12-02, ZONE_FULL_LOAD) Behind a zone load's black screen and its immediate fade-in frames (RX_VK_ZONE_FULL_FRAMES,
+// default 20; 0 = off): bypass TP1 small-first downscaling (when direct memory is above reserve) and upload_defer so floor
+// and world textures finish loading at full resolution behind the black transition instead of popping in blurry 4-5 s later.
+static uint64_t zone_full_frames() {
+    static const uint64_t v = [] {
+        const char* e = getenv("RX_VK_ZONE_FULL_FRAMES");
+        const uint64_t n = e ? (uint64_t)std::max(0, atoi(e)) : 20ull;
+        if (n) logf("vk: behind a load's black screen (+%llu fade-in frames): new textures load full-size and non-deferred "
+                    "(ZONE_FULL_LOAD; RX_VK_ZONE_FULL_FRAMES=0: off)", (unsigned long long)n);
+        return n;
+    }();
+    return v;
+}
+static std::atomic<bool> zone_dark_active{false};
+static std::atomic<uint64_t> zone_full_until{0};
+static bool in_zone_full_load() {
+    if (!zone_full_frames()) return false;
+    return zone_dark_active.load(std::memory_order_relaxed) ||
+           texture_frame_no() <= zone_full_until.load(std::memory_order_relaxed);
+}
 namespace {
 
 uint64_t mix(uint64_t h, uint64_t v) {
@@ -448,8 +478,38 @@ uint64_t pool_key_of(const VkImageCreateInfo& ci) {
     k = mix(k, (uint64_t)ci.usage << 8 | (uint64_t)ci.tiling);
     return k | 1;   // (0: not pooled)
 }
+// (PH1, upstream #2843) RX_VK_TARGET_POOL_HOLD=<presents>: a shape the game asks for again and again in that window keeps its images
+// in the pool (target_pool.h Demand). Off unless set (a memory-raising feature: opt-in on the PS5); 1: 128 presents
+/// (under pool_mu) `at` out of its shape's bucket (the bucket gone when empty); pool_by_age itself is the caller's
+void pool_unindex_age(uint64_t key, std::list<Pooled>::iterator at) {
+    auto bucket = target_pool.find(key);
+    if (bucket == target_pool.end()) return;
+    if (auto it = std::find(bucket->second.begin(), bucket->second.end(), at); it != bucket->second.end()) bucket->second.erase(it);
+    if (bucket->second.empty()) target_pool.erase(bucket);
+}
+uint64_t pool_hold_window() {
+    static const uint64_t v = [] {
+        const uint64_t w = target_pool::hold_window(getenv("RX_VK_TARGET_POOL_HOLD"));
+        if (w) logf("vk: render target pool: a shape asked for in %llu of the last %llu presents keeps its images while free memory "
+                    "allows (PH1, RX_VK_TARGET_POOL_HOLD)",
+                    (unsigned long long)target_pool::Demand::kPresents, (unsigned long long)w);
+        return w;
+    }();
+    return v;
+}
+bool pool_hold_on() { return pool_hold_window() != 0; }
+// (under pool_mu) how often each shape was asked for (RX_VK_TARGET_POOL_HOLD)
+std::unordered_map<uint64_t, target_pool::Demand> pool_demand;
+/// (under pool_mu) Whether the pooled images of `key` are all within its stock: kept for it (RX_VK_TARGET_POOL_HOLD)
+bool pool_held(uint64_t key) {
+    if (!pool_hold_on()) return false;
+    const auto d = pool_demand.find(key);
+    const auto bucket = target_pool.find(key);
+    return d != pool_demand.end() && bucket != target_pool.end() && bucket->second.size() <= d->second.stock(frame_no, pool_hold_window());
+}
 bool pool_take(uint64_t key, VkImage& image, VmaAllocation& allocation, std::unordered_map<uint64_t, VkImageView>& views) {
     std::lock_guard lk(pool_mu);
+    if (pool_hold_on()) pool_demand[key].asked(frame_no, pool_hold_window());
     auto it = target_pool.find(key);
     if (it == target_pool.end() || it->second.empty()) return false;
     const auto node = it->second.back();
@@ -487,23 +547,35 @@ size_t pool_trim() {
     const uint64_t cap = pool_pressure >= 2 ? 0 : pool_pressure == 1 ? full_cap / 2 : full_cap;
     const size_t most = pool_pressure > 0 ? 64 : 16;
     size_t n = 0;
-    while (!pool_by_age.empty() && n < most) {
-        Pooled& oldest = pool_by_age.front();
+    // (PH1: over the bound, the oldest, held or not; then the idle ones from the oldest, but the images held for their shape stay
+    // while there is room: no pressure, and on the PS5 free memory above the reserve, the band and 256 MB. Off: the walk never
+    // skips, so it always takes the oldest, as before)
+    const bool hold = pool_hold_on() && pool_pressure == 0 &&
+                      hos_ps5_direct_room() >= ps5_tex_reserve() + ps5_evict_band() + (256ull << 20);
+    auto at = pool_by_age.begin();
+    while (at != pool_by_age.end() && n < most) {
+        Pooled& oldest = *at;
         if (pool_bytes <= cap && !target_pool::idle_out(frame_no, oldest.since, idle)) break;
-        auto bucket = target_pool.find(oldest.key);
-        bucket->second.pop_front();
-        if (bucket->second.empty()) target_pool.erase(bucket);
+        if (hold && pool_bytes <= cap && pool_held(oldest.key)) {
+            ++at;
+            continue;
+        }
+        pool_unindex_age(oldest.key, at);
         pool_destroy(oldest);
         pool_bytes -= oldest.bytes;
         --pool_n;
-        pool_by_age.pop_front();
+        at = pool_by_age.erase(at);
         ++n;
     }
+    if (pool_hold_on() && frame_no % pool_hold_window() == 0)   // (shapes not asked for in the window forgotten)
+        std::erase_if(pool_demand, [](const auto& entry) { return entry.second.stale(frame_no, pool_hold_window()); });
     return n;
 }
 
 // ---- the recording's upload command buffer ----
 thread_local VkCommandBuffer up_cmd = VK_NULL_HANDLE;   // (each recording thread's: a parallel replay's segments
+std::atomic<uint64_t> next_rec_id{1};   // (DS1: each recording's id, for the depth layouts' upload ordering)
+thread_local uint64_t up_rec_id = 0;
 uint64_t rec_value = 0;                                   // record their own uploads)
 thread_local bool up_used = false;
 thread_local uint64_t tl_seg = 0;
@@ -928,7 +1000,67 @@ int astc_block_alpha(const uint8_t* blk) {
     return 0;
 }
 /// The texture's ASTC storage, read where it is: 1 alpha, 0 none, -1 not readable or no valid block
+/// (2026-12-02, ALPHA_CACHE + MT_ALPHA) 82.log L964 showed scanning a 57.8 MB 90-layer opaque terrain array
+/// (3.6M blocks) on 1 thread stalled texture_lookup for 77 ms, and re-scanned on every restore/remake. Cache by
+/// (gpu, size, content fingerprint) and scan >= 2 MB contiguous storages across 4 threads with atomic early-out.
 int astc_storage_alpha(uint64_t gpu, uint64_t size) {
+    uint64_t avail0 = 0;
+    const uint8_t* p0 = host->gpu_ptr ? host->gpu_ptr(gpu, &avail0) : nullptr;
+    uint64_t cache_key = 0;
+    if (p0 && avail0 >= size && size >= 64) {
+        uint64_t h = gpu ^ (size * 0x9e3779b97f4a7c15ull);
+        const uint64_t offs[4] = {0, 16, (size / 2) & ~uint64_t(15), (size - 32) & ~uint64_t(15)};
+        for (uint64_t off : offs) {
+            uint64_t w0, w1;
+            std::memcpy(&w0, p0 + off, 8);
+            std::memcpy(&w1, p0 + off + 8, 8);
+            h = mix(h, w0 ^ (w1 * 0xbf58476d1ce4e5b9ull));
+        }
+        cache_key = h ? h : 1;
+        static std::mutex alpha_mu;
+        static std::unordered_map<uint64_t, int> alpha_cache;
+        {
+            std::lock_guard lk(alpha_mu);
+            if (const auto it = alpha_cache.find(cache_key); it != alpha_cache.end()) return it->second;
+        }
+        int res = -1;
+        const uint64_t nblk = size / 16;
+        if (size >= (2u << 20)) {
+            const uint32_t nt = std::clamp(std::thread::hardware_concurrency() / 2, 2u, 4u);
+            std::atomic<bool> found{false};
+            std::atomic<uint64_t> valid_any{0};
+            auto scan = [&](uint32_t t) {
+                const uint64_t b0 = (nblk * t) / nt, b1 = (nblk * (t + 1)) / nt;
+                uint64_t v = 0;
+                for (uint64_t b = b0; b < b1; ++b) {
+                    if ((b & 255u) == 0 && found.load(std::memory_order_relaxed)) break;
+                    const int a = astc_block_alpha(p0 + b * 16);
+                    if (a >= 0) v++;
+                    if (a > 0) { found.store(true, std::memory_order_relaxed); break; }
+                }
+                if (v) valid_any.fetch_add(v, std::memory_order_relaxed);
+            };
+            std::vector<std::thread> pool;
+            for (uint32_t t = 1; t < nt; t++) pool.emplace_back([&scan, t] { scan(t); });
+            scan(0);
+            for (std::thread& th : pool) th.join();
+            res = found.load(std::memory_order_relaxed) ? 1 : valid_any.load(std::memory_order_relaxed) ? 0 : -1;
+        } else {
+            uint64_t valid = 0;
+            for (uint64_t b = 0; b < nblk; ++b) {
+                const int a = astc_block_alpha(p0 + b * 16);
+                if (a >= 0) valid++;
+                if (a > 0) { res = 1; break; }
+            }
+            if (res < 0) res = valid ? 0 : -1;
+        }
+        if (res >= 0) {
+            std::lock_guard lk(alpha_mu);
+            if (alpha_cache.size() > 65536) alpha_cache.clear();
+            alpha_cache.emplace(cache_key, res);
+        }
+        return res;
+    }
     uint64_t valid = 0;
     std::vector<uint8_t> tmp;
     for (uint64_t at = 0; at < size;) {
@@ -990,6 +1122,56 @@ VkFormat astc_kept_format(const nvn_tex* t, int bw, int bh) {
         const auto t0 = std::chrono::steady_clock::now();
         const int a = astc_storage_alpha(t->gpu, t->L.size);
         bc1_scan_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+#ifdef __PROSPERO__
+        // (2026-11-29, BC2C) BC1 where it does not show. yuzu: BC1 a visible loss, BC3/BC7 "marginally softer". An sRGB ASTC
+        // texture is colour (what the eye reads: characters' cloth and faces, the world's albedo); the linear ones are normal,
+        // roughness, occlusion and mask maps, where BC1's loss hides. RX_VK_ASTC_COLOR_BC7=1: opaque colour ASTC as BC7 (twice
+        // BC1's memory) while more than the reserve and the band are free; else BC1 as before. Off by default (more memory)
+        static const bool color_bc7 = getenv("RX_VK_ASTC_COLOR_BC7") && atoi(getenv("RX_VK_ASTC_COLOR_BC7")) != 0;
+        // (2026-11-30, BC2S: the choice sticks to the texture. Made by free memory at each creation, a texture first kept as BC7
+        // could be made again as BC1 when memory dipped (a restore at its own size, a remake after an eviction): another format
+        // for the same game texture mid-play, the moment new textures come in (Link's wet look: white, then see-through, for a
+        // flash at the first water, declogs 7 with BC2C on). The first choice for a texture's storage, format and size is kept)
+        bool bc7_pick = false;
+        if (a == 0 && color_bc7 && bc7_enabled() && t->d.format >= 0x87 && t->d.format <= 0x94) {
+            static std::mutex pick_mu;
+            static std::unordered_map<uint64_t, bool> picked;   // (storage address, NVN format and size: the first choice)
+            const uint64_t key = t->gpu ^ ((uint64_t)t->d.format << 56) ^ ((uint64_t)t->L.size << 20);
+            std::lock_guard lk(pick_mu);
+            const auto it = picked.find(key);
+            if (it != picked.end()) bc7_pick = it->second;
+            else {
+                // (2026-11-30, BC2U) RX_VK_ASTC_COLOR_BC7=2: BC7 whatever the room (19.log: 834 MB free at the least, under the line
+                // of ~1150, so most colour textures still went BC1 and the test said nothing). The memory guard's caps still apply
+                static const bool always = atoi(getenv("RX_VK_ASTC_COLOR_BC7")) == 2;
+                bc7_pick = always || hos_ps5_direct_room() >= ps5_tex_reserve() + ps5_evict_band() + (128ull << 20);
+                if (picked.size() > 200000) picked.clear();   // (bounded: ~200k storages, a few MB)
+                picked.emplace(key, bc7_pick);
+            }
+        }
+        if (bc7_pick) {
+            static std::atomic<uint64_t> n_color{0};
+            const uint64_t n = ++n_color;
+            if (n <= 3 || (n & (n - 1)) == 0)
+                logf("vk: opaque colour (sRGB) ASTC kept as BC7, not BC1: %llu so far (BC2C, RX_VK_ASTC_COLOR_BC7)", (unsigned long long)n);
+            bc_wide_made++;
+            return VK_FORMAT_BC7_UNORM_BLOCK;
+        }
+#endif
+        // (2026-11-30, AB1) Aux maps (linear ASTC: normal, roughness, occlusion and mask maps, their channels each a quantity of its
+        // own) as BC7, not BC1. BC1 puts a block's colours on one line through RGB, so independent channels bleed into each other;
+        // declogs/16.log: with RX_VK_ASTC_BC1=0 (every opaque ASTC as BC7) the building shadows that went missing up close came back,
+        // where RX_VK_ASTC_COLOR_BC7=1 (the colour ones alone as BC7) had not brought them. RX_VK_ASTC_AUX_BC7=1 (opt-in): aux maps
+        // BC7, colour maps BC1 as before (Link's colour as BC7 went with the first water's flash, declogs 7)
+        static const bool aux_bc7 = getenv("RX_VK_ASTC_AUX_BC7") && atoi(getenv("RX_VK_ASTC_AUX_BC7")) != 0;
+        if (a == 0 && aux_bc7 && bc7_enabled() && !(t->d.format >= 0x87 && t->d.format <= 0x94)) {
+            static std::atomic<uint64_t> n_aux{0};
+            const uint64_t n = ++n_aux;
+            if (n <= 3 || (n & (n - 1)) == 0)
+                logf("vk: opaque aux (linear) ASTC kept as BC7, not BC1: %llu so far (AB1, RX_VK_ASTC_AUX_BC7)", (unsigned long long)n);
+            bc_wide_made++;
+            return VK_FORMAT_BC7_UNORM_BLOCK;
+        }
         if (a == 0) {
             const uint64_t n = ++bc1_made;
             if (n <= 3 || (n & (n - 1)) == 0)
@@ -1430,11 +1612,19 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
     // holds all of it, no capture keeps a copy of it, and each level's start (and the layer stride) meets the storage alignment;
     // else staged as before. RX_VK_ASTC_DIRECT=0: always staged
     static const bool astc_direct_on = !getenv("RX_VK_ASTC_DIRECT") || env_on("RX_VK_ASTC_DIRECT");
+    // (2026-12-02, ASTC_NO_IMPORT) Only read ASTC blocks in place if the pool is ALREADY imported; never trigger a
+    // synchronous 3-30.5 ms import_pool() + [ps5] guest commit for a one-time-decoded 80-400 KB ASTC texture (78.log:
+    // 5,376 imports = 2,112 ms + pinned direct RAM). Staging memcpy takes ~0.02 ms. RX_VK_ASTC_DIRECT_IMPORT=1: old behavior.
+    static const bool astc_direct_import = env_on("RX_VK_ASTC_DIRECT_IMPORT");
     const uint64_t sb_align = std::max<uint64_t>(dev.props.limits.minStorageBufferOffsetAlignment, 4);
     BufferRef direct{};
     if (astc_direct_on && (uint64_t)tex.layers * layer_size <= total && !(tex.gpu < (1ull << 40) && memory_has_shadow(tex.gpu, total)) &&
         layer_size % sb_align == 0 && layer_size <= UINT32_MAX) {
-        direct = gpu_buffer(tex.gpu, (uint64_t)tex.layers * layer_size);
+        const uint64_t span_bytes = (uint64_t)tex.layers * layer_size;
+        // (ASTC_NO_IMPORT: small < 4 MB ASTC textures skip synchronous pool import; giant >= 4 MB arrays like the 57.8 MB
+        // 90-layer terrain array in 82.log L993 import once (~5 ms) instead of 39.4 ms CPU staging memcpy + flush!)
+        direct = (astc_direct_import || span_bytes >= (4u << 20)) ? gpu_buffer(tex.gpu, span_bytes)
+                                                                  : gpu_buffer_if_imported(tex.gpu, span_bytes);
         for (uint32_t level = 0; direct && level < tex.levels; ++level) {
             const LevelGeo g = level_geo(tex, level);
             const uint64_t off = g.offset - tail0;
@@ -1605,12 +1795,125 @@ bool unswizzle_ready() {
     return true;
 }
 
+namespace {   // (DS1, upstream #2705: the depth/stencil layouts' barriers)
+void emit_layout_barrier(VkCommandBuffer cmd, Texture* tex, VkImageLayout old_l, VkImageLayout new_l, bool discard) {
+    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    switch (old_l) {
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+        b.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        b.srcAccessMask = discard ? 0 : VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        break;
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+        b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b.srcAccessMask = 0;
+        break;
+    case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+        b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        b.srcAccessMask = 0;
+        break;
+    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+        b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        b.srcAccessMask = discard ? 0 : VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        break;
+    case VK_IMAGE_LAYOUT_UNDEFINED:
+        b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+        b.srcAccessMask = 0;
+        break;
+    default:
+        b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        b.srcAccessMask = discard ? 0 : VK_ACCESS_2_MEMORY_WRITE_BIT;
+        break;
+    }
+    switch (new_l) {
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+        b.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        b.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        break;
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        break;
+    case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        break;
+    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        b.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        break;
+    default:
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        break;
+    }
+    b.oldLayout = discard ? VK_IMAGE_LAYOUT_UNDEFINED : old_l;
+    b.newLayout = new_l;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = tex->image;
+    b.subresourceRange = {tex->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.imageMemoryBarrierCount = 1;
+    di.pImageMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &di);
+}
+
+// Brackets layout transitions recorded onto the upload command buffer (which runs before r.cmd on the GPU): if r.cmd already
+// recorded transitions for tex in this recording, transition from layout_before_cmd and restore layout_before_cmd on exit
+// while leaving tex->layout (r.cmd's tail layout) unchanged. Nothing with the switch off.
+struct UploadLayoutGuard {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    Texture* tex = nullptr;
+    VkImageLayout restore = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout cur = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool active = false;
+    bool entered = false;
+    UploadLayoutGuard() = default;
+    UploadLayoutGuard(VkCommandBuffer c, Texture* t, VkImageLayout want, bool discard) { begin(c, t, want, discard); }
+    void begin(VkCommandBuffer c, Texture* t, VkImageLayout want, bool discard) {
+        if (!ds_tracked(t) || !t->image) return;
+        if (entered) {
+            if (active && cur != want) {
+                emit_layout_barrier(cmd, tex, cur, want, false);
+                cur = want;
+            } else if (!active && t->layout != want) {
+                emit_layout_barrier(c, t, t->layout, want, false);
+                t->layout = want;
+            }
+            return;
+        }
+        entered = true;
+        cmd = c, tex = t;
+        if (t->layout_cmd_rec != up_rec_id) {
+            if (t->layout != want || discard) {
+                emit_layout_barrier(c, t, t->layout, want, discard);
+                t->layout = want;
+            }
+            return;
+        }
+        active = true;
+        restore = t->layout_before_cmd;
+        cur = restore;
+        if (cur != want || discard) {
+            emit_layout_barrier(c, t, cur, want, discard);
+            cur = want;
+        }
+    }
+    ~UploadLayoutGuard() {
+        if (active && cur != restore)
+            emit_layout_barrier(cmd, tex, cur, restore, false);
+    }
+    UploadLayoutGuard(const UploadLayoutGuard&) = delete;
+    UploadLayoutGuard& operator=(const UploadLayoutGuard&) = delete;
+};
+}  // namespace (DS1)
+
 /// The whole texture (every level and layer dirty overlaps) unswizzled on the GPU; false: not a texture for it
 bool upload_unswizzle_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
     if (tex.type != VK_IMAGE_TYPE_2D || tex.astc || tex.bc || !(tex.usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
         is_bc(tex.format) || is_astc(tex.format) || is_depth_format(tex.format) || nvn_tex_is_linear(&tex.d))
         return false;
-    if (total < (8u << 20) || tex.block_w != 1 || tex.block_h != 1) return false;
+    // (2026-12-02: lowered 8 MB -> 4 MB so 1746x982 NVN 0xa 6.9 MB also runs on GPU instead of 76.6 ms CPU)
+    if (total < (4u << 20) || tex.block_w != 1 || tex.block_h != 1) return false;
     int widen_from = 0;
     widened(tex.d.format ? vk_format(tex.nvn_format).format : tex.format, &widen_from);
     if (widen_from) return false;
@@ -1674,6 +1977,128 @@ bool upload_unswizzle_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
         vkCmdPushConstants(cmd, unsw_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
         checkpoint_mark(cmd, tex.gpu, 'g');
         vkCmdDispatch(cmd, (g.tw + 31) / 32, (g.th + 31) / 32, tex.layers);
+        st_bytes += (int64_t)g.swizzled * tex.layers;
+    }
+    full_barrier(cmd);
+    descriptors_disturbed();
+    return true;
+}
+
+// ---- (2026-12-02, GPU_UNSWIZZLE_BC) Large native BC1-BC7 block-linear textures unswizzled on the GPU into bc_out
+// (4 MB VRAM scratch) + vkCmdCopyBufferToImage in <= 4 MB strips. 78.log: 4096x4096 NVN 0x4b (87 ms), 2048x2048x3
+// NVN 0x4d/0x50 (46-67 ms) = 633 ms of CPU freezes -> < 1 ms GPU dispatches, 0 extra VRAM. RX_VK_GPU_UNSWIZZLE_BC=0: off ----
+struct UnswizzleBcPush {
+    uint32_t bw, strip_h, y_start, layer_start, nlayers, bytes_per_block_log2;
+    uint32_t layer_stride, block_size, x_shift, block_height, block_height_mask, native_tiling;
+};
+VkDescriptorSetLayout unsw_bc_set = VK_NULL_HANDLE;
+VkPipelineLayout unsw_bc_layout = VK_NULL_HANDLE;
+VkPipeline unsw_bc_pipe = VK_NULL_HANDLE;
+bool unswizzle_bc_ready() {
+    static int state = 0;
+    if (state) return state > 0;
+    state = -1;
+    if (!dev.push_descriptor || !vkCmdPushDescriptorSetKHR) return false;
+    if (getenv("RX_VK_GPU_UNSWIZZLE") && !atoi(getenv("RX_VK_GPU_UNSWIZZLE"))) return false;
+    if (getenv("RX_VK_GPU_UNSWIZZLE_BC") && !atoi(getenv("RX_VK_GPU_UNSWIZZLE_BC"))) return false;
+    const VkDescriptorSetLayoutBinding b[2] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    li.bindingCount = 2;
+    li.pBindings = b;
+    if (vkCreateDescriptorSetLayout(dev.device, &li, nullptr, &unsw_bc_set) != VK_SUCCESS) return false;
+    const VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(UnswizzleBcPush)};
+    VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pi.setLayoutCount = 1;
+    pi.pSetLayouts = &unsw_bc_set;
+    pi.pushConstantRangeCount = 1;
+    pi.pPushConstantRanges = &pr;
+    if (vkCreatePipelineLayout(dev.device, &pi, nullptr, &unsw_bc_layout) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = sizeof(BLOCK_LINEAR_UNSWIZZLE_BC_COMP_SPV);
+    mi.pCode = BLOCK_LINEAR_UNSWIZZLE_BC_COMP_SPV;
+    VkShaderModule m = VK_NULL_HANDLE;
+    IntelDriverGate gate;
+    if (extern_guarded_shader_module(&mi, &m) != VK_SUCCESS) return false;
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = m;
+    ci.stage.pName = "main";
+    ci.layout = unsw_bc_layout;
+    const VkResult r = extern_guarded_compute(VK_NULL_HANDLE, &ci, &unsw_bc_pipe);
+    vkDestroyShaderModule(dev.device, m, nullptr);
+    if (r != VK_SUCCESS) return false;
+    state = 1;
+    logf("vk: big native BC block-linear textures are unswizzled on the GPU (RX_VK_GPU_UNSWIZZLE_BC=0: the CPU)");
+    return true;
+}
+bool upload_unswizzle_bc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
+    if (tex.type != VK_IMAGE_TYPE_2D || tex.astc || tex.bc || tex.sparse || !is_bc(tex.format) || nvn_tex_is_linear(&tex.d))
+        return false;
+    if (total < (2u << 20) || tex.block_w != 4 || tex.block_h != 4 || (tex.bpb != 8 && tex.bpb != 16)) return false;
+    if (!unswizzle_bc_ready()) return false;
+    const uint64_t bc_out_bytes = (uint64_t)(kBcDim / 4) * (kBcDim / 4) * bc_layers() * 16;
+    const BufferRef src = gpu_buffer(tex.gpu, total);
+    const uint64_t align = std::max<uint64_t>(dev.props.limits.minStorageBufferOffsetAlignment, 16);
+    if (!src || (src.offset % align)) return false;
+    for (uint32_t level = 0; level < tex.levels; level++) {
+        const LevelGeo g = level_geo(tex, level);
+        if (g.td != 1 || g.tile_d || (g.offset % align) || g.offset >= total) return false;
+        if (!tex.layers || !g.swizzled || g.swizzled > total - g.offset ||
+            (tex.layers > 1 && tex.L.layer_size > (total - g.offset - g.swizzled) / (tex.layers - 1))) return false;
+        const uint64_t range = (tex.layers - 1ull) * tex.L.layer_size + g.swizzled;
+        if (range > dev.props.limits.maxStorageBufferRange || range > src.size || g.offset > src.size - range ||
+            tex.layers > dev.props.limits.maxComputeWorkGroupCount[2]) return false;
+        if ((uint64_t)g.tw * (uint64_t)tex.bpb > bc_out_bytes) return false;
+    }
+    VkCommandBuffer cmd = upload_cmd();
+    if (!bc_scratch_layout(cmd, false)) return false;
+    const uint32_t bpb_log2 = tex.bpb == 8 ? 3u : 4u;
+    for (uint32_t level = 0; level < tex.levels; level++) {
+        const LevelGeo g = level_geo(tex, level);
+        bool any = false;
+        for (uint32_t layer = 0; layer < tex.layers && !any; layer++)
+            any = overlaps(dirty, g.offset + (uint64_t)layer * tex.L.layer_size,
+                           g.offset + (uint64_t)layer * tex.L.layer_size + g.swizzled);
+        if (!any) continue;
+        const uint64_t row_bytes = (uint64_t)g.tw * (uint64_t)tex.bpb;
+        const uint64_t layer_bytes = row_bytes * g.th;
+        const uint32_t gobs_x = (uint32_t)(((uint64_t)g.tw * tex.bpb + 63) >> 6);
+        const uint32_t x_shift = 9 + g.tile_h;
+        const uint32_t block_size = gobs_x << x_shift;
+        VkDescriptorBufferInfo bi_in{src.buffer, src.offset + g.offset, (tex.layers - 1ull) * tex.L.layer_size + g.swizzled};
+        VkDescriptorBufferInfo bi_out{bc_out, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        w[0].dstBinding = 0, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, w[0].pBufferInfo = &bi_in;
+        w[1].dstBinding = 1, w[1].descriptorCount = 1, w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, w[1].pBufferInfo = &bi_out;
+        auto run_strip = [&](uint32_t y0, uint32_t sh, uint32_t l0, uint32_t nl) {
+            full_barrier(cmd);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, unsw_bc_pipe);
+            vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, unsw_bc_layout, 0, 2, w);
+            UnswizzleBcPush pc{g.tw, sh, y0, l0, nl, bpb_log2, (uint32_t)tex.L.layer_size, block_size, x_shift,
+                               g.tile_h, (1u << g.tile_h) - 1, 1u};
+            vkCmdPushConstants(cmd, unsw_bc_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+            checkpoint_mark(cmd, tex.gpu, 'b');
+            vkCmdDispatch(cmd, (g.tw + 15) / 16, (sh + 15) / 16, nl);
+            full_barrier(cmd);
+            const uint32_t ext_h = std::min(g.h - y0 * 4, sh * 4);
+            const VkBufferImageCopy c{0, g.tw * 4, sh * 4, {VK_IMAGE_ASPECT_COLOR_BIT, level, l0, nl},
+                                      {0, (int32_t)(y0 * 4), 0}, {g.w, ext_h, 1}};
+            vkCmdCopyBufferToImage(cmd, bc_out, tex.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        };
+        if (layer_bytes <= bc_out_bytes) {
+            const uint32_t max_l = (uint32_t)std::max<uint64_t>(1, bc_out_bytes / layer_bytes);
+            for (uint32_t l0 = 0; l0 < tex.layers; l0 += max_l)
+                run_strip(0, g.th, l0, std::min(max_l, tex.layers - l0));
+        } else {
+            const uint32_t strip_h = (uint32_t)std::max<uint64_t>(1, bc_out_bytes / row_bytes);
+            for (uint32_t layer = 0; layer < tex.layers; layer++)
+                for (uint32_t y0 = 0; y0 < g.th; y0 += strip_h)
+                    run_strip(y0, std::min(strip_h, g.th - y0), layer, 1);
+        }
         st_bytes += (int64_t)g.swizzled * tex.layers;
     }
     full_barrier(cmd);
@@ -1845,6 +2270,7 @@ struct UpSlow { int64_t ns; uint32_t w, h, layers, nvn; int route; uint64_t byte
 std::vector<UpSlow> up_slowest;
 std::mutex up_mu;   // (uploads may come from a parallel replay's threads)
 std::atomic<int64_t> frame_upload_ns{0};   // (this frame's time in upload(), every thread's)
+std::atomic<int64_t> frame_astc_uploads{0}, frame_astc_bytes{0};   // (2026-12-02, UPLOAD_GPU_CAP: GPU ASTC work queued this frame)
 std::atomic<int64_t> st_deferred{0}, st_deferred_frame{0};
 void upload_frame_report() {
     std::lock_guard lk(up_mu);
@@ -1879,6 +2305,10 @@ bool upload(Texture& tex, const Ranges* dirty) {
     const bool ok = upload_inner(tex, dirty);
     const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
     frame_upload_ns.fetch_add(ns, std::memory_order_relaxed);
+    if (up_route == UP_ASTC) {
+        frame_astc_uploads.fetch_add(1, std::memory_order_relaxed);
+        frame_astc_bytes.fetch_add((int64_t)tex.guest_size, std::memory_order_relaxed);
+    }
     std::lock_guard lk(up_mu);
     UpStat& u = up_frame[up_route];
     u.n++, u.bytes += (int64_t)tex.guest_size, u.ns += ns;
@@ -1980,6 +2410,7 @@ bool reuse_upload(Texture& tex, uint64_t total) {
     st_reuse_hash_bytes += (int64_t)total;
     if (tex.sparse || tex.type != VK_IMAGE_TYPE_2D || !tex.image) return false;
     Texture* from;
+    if (ds_tracked(&tex)) return false;   // (DS1: a depth image's copy would need its layouts; made as before)
     {
         std::lock_guard lk(reuse_mu);
         if (!freed.size()) return false;
@@ -2022,8 +2453,10 @@ void clear_to_zero(Texture& tex) {
     checkpoint_mark(upload_cmd(), tex.gpu, 'u');
     const VkImageSubresourceRange range{tex.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
     if (tex.aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+        const VkImageLayout zl = ds_layout(&tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        UploadLayoutGuard lg(upload_cmd(), &tex, zl, true);
         const VkClearDepthStencilValue z{0.0f, 0};
-        vkCmdClearDepthStencilImage(upload_cmd(), tex.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &range);
+        vkCmdClearDepthStencilImage(upload_cmd(), tex.image, zl, &z, 1, &range);
     } else {
         const VkClearColorValue z{};
         vkCmdClearColorImage(upload_cmd(), tex.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &range);
@@ -2195,7 +2628,8 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
     up_route = UP_CPU;
     if (tex.bc) return false;   // (no CPU path into BC3)
     // (the GPU's unswizzle reads guest memory as it is: not where the capture kept the storage as it was at its submit)
-    if (!(tex.gpu < (1ull << 40) && memory_has_shadow(tex.gpu, total)) && upload_unswizzle_gpu(tex, total, dirty))
+    if (!(tex.gpu < (1ull << 40) && memory_has_shadow(tex.gpu, total)) &&
+        (upload_unswizzle_gpu(tex, total, dirty) || upload_unswizzle_bc_gpu(tex, total, dirty)))
         return up_route = UP_GPU, true;
     const bool linear = nvn_tex_is_linear(&tex.d);
     int widen_from = 0;
@@ -2232,8 +2666,10 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                 texture_resident_flush(&tex);
                 checkpoint_mark(upload_cmd(), tex.gpu, 'u');
                 const VkImageSubresourceRange range{tex.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+                const VkImageLayout zl = ds_layout(&tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                UploadLayoutGuard lg(upload_cmd(), &tex, zl, true);
                 const VkClearDepthStencilValue z{0.0f, 0};
-                vkCmdClearDepthStencilImage(upload_cmd(), tex.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &range);
+                vkCmdClearDepthStencilImage(upload_cmd(), tex.image, zl, &z, 1, &range);
                 const int64_t k = ++dz_n;
                 dz_bytes += (int64_t)total;
                 if (k <= 4 || k % 200 == 0)
@@ -2252,6 +2688,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
     std::vector<VkBufferImageCopy> copies;
     std::vector<uint8_t> scratch, lin;
     VkBuffer buffer = VK_NULL_HANDLE;
+    UploadLayoutGuard up_guard;   // (DS1: a depth image's copies in TRANSFER_DST_OPTIMAL; nothing with the switch off)
     // (2026-11-21, base PS5: the camera-turn hitches) an array of many small layers (the 128x128 material arrays of 200-400 layers,
     // 9 MB each, 17-24 ms each on the replay thread, two or three in one frame: "a frame's uploads took 60-150 ms") was unswizzled
     // layer by layer, level by level, on this thread alone: thousands of small pieces. Now each piece read straight from guest
@@ -2303,7 +2740,9 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                 if (buffer && st.buffer != buffer && !copies.empty()) {   // (a new arena: copy what the last one holds, as below)
                     texture_resident_flush(&tex);
                     checkpoint_mark(upload_cmd(), tex.gpu, 'u');
-                    vkCmdCopyBufferToImage(upload_cmd(), buffer, tex.image, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)copies.size(), copies.data());
+                    const VkImageLayout up_layout = ds_layout(&tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    up_guard.begin(upload_cmd(), &tex, up_layout, false);   // (DS1: never discarded here: what a partial upload leaves stays)
+                    vkCmdCopyBufferToImage(upload_cmd(), buffer, tex.image, up_layout, (uint32_t)copies.size(), copies.data());
                     copies.clear();
                 }
                 buffer = st.buffer;
@@ -2383,7 +2822,9 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                 if (buffer && st.buffer != buffer && !copies.empty()) {   // (a new arena: copy what the last one holds)
                     texture_resident_flush(&tex);
                     checkpoint_mark(upload_cmd(), tex.gpu, 'u');
-                    vkCmdCopyBufferToImage(upload_cmd(), buffer, tex.image, VK_IMAGE_LAYOUT_GENERAL,
+                    const VkImageLayout up_layout = ds_layout(&tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    up_guard.begin(upload_cmd(), &tex, up_layout, false);   // (DS1: never discarded here: what a partial upload leaves stays)
+                    vkCmdCopyBufferToImage(upload_cmd(), buffer, tex.image, up_layout,
                                            (uint32_t)copies.size(), copies.data());
                     copies.clear();
                 }
@@ -2574,7 +3015,9 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
     if (!copies.empty()) {
         texture_resident_flush(&tex);
         checkpoint_mark(upload_cmd(), tex.gpu, 'u');
-        vkCmdCopyBufferToImage(upload_cmd(), buffer, tex.image, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)copies.size(),
+        const VkImageLayout up_layout = ds_layout(&tex, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        up_guard.begin(upload_cmd(), &tex, up_layout, false);   // (DS1: never discarded here: what a partial upload leaves stays)
+        vkCmdCopyBufferToImage(upload_cmd(), buffer, tex.image, up_layout, (uint32_t)copies.size(),
                                copies.data());
     }
     return true;
@@ -2912,14 +3355,50 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
             // The guard is the room, looked at for every texture: as it falls the cap falls with it. RX_VK_PRESS_TIERS=0: 128
             // under the reserve and 32 under half of it, as before
             static const bool tiers = !getenv("RX_VK_PRESS_TIERS") || atoi(getenv("RX_VK_PRESS_TIERS")) != 0;
-            const uint32_t cap = room < reserve / 2 ? 32 : (tiers && room >= reserve / 8 * 7) ? 512 : 128;
-            while (room < reserve && x.skip + 1 < x.levels && (std::max(x.width, x.height) >> x.skip) > cap) x.skip++, x.pressed = true;
+            uint32_t cap = room < reserve / 2 ? 32 : (tiers && room >= reserve / 8 * 7) ? 512 : 128;
+            // (2026-11-29, AC1, after VIctory's own cap for aux maps) Normal, roughness, occlusion and mask maps (linear ASTC; the
+            // colour ones are sRGB) lose detail first: a level less on them shows far less than on the colour. Under the reserve
+            // they take a quarter of the colour's cap (32 at least); in the band over it (BE1) they are made at 512 already, while
+            // the colour is made whole. RX_VK_PRESS_AUX=0: one cap for all, as before
+            // (UI1) and not a texture of the interface's kind: uneven sides or fewer than four levels (fonts, icons, menus,
+            // the HUD), which the caps turned to mush. RX_VK_PRESS_UI=0: those capped too, as before
+            static const bool aux_first = !getenv("RX_VK_PRESS_AUX") || atoi(getenv("RX_VK_PRESS_AUX")) != 0;
+            static const bool ui_spared = !getenv("RX_VK_PRESS_UI") || atoi(getenv("RX_VK_PRESS_UI")) != 0;
+            const bool color = x.nvn_format >= 0x87 && x.nvn_format <= 0x94;
+            {   // (AC1's check: how many of the game's ASTC textures are colour (sRGB) and how many aux (linear), by count and MB)
+                static std::atomic<uint64_t> n_c{0}, n_a{0}, b_c{0}, b_a{0};
+                (color ? n_c : n_a)++, (color ? b_c : b_a) += bytes_at(0);
+                const uint64_t n = n_c + n_a;
+                if (n == 64 || ((n & (n - 1)) == 0 && n >= 256))
+                    logf("vk: ASTC textures so far: %llu colour (sRGB, %llu MB as RGBA8) and %llu aux (linear: normal, roughness, masks; "
+                         "%llu MB) (AC1)", (unsigned long long)n_c.load(), (unsigned long long)(b_c.load() >> 20),
+                         (unsigned long long)n_a.load(), (unsigned long long)(b_a.load() >> 20));
+            }
+            // (UI1b, lsfg12.log: uneven sides alone took 768x768 and 576x576 world textures with 10 levels, 1800 of them spared
+            // while memory was short; the interface's have few levels, so that is the test now)
+            const bool ui_like = ui_spared && x.levels < 4;
+            bool short_now = room < reserve;
+            if (aux_first && !color) {
+                if (short_now) cap = std::max(32u, cap / 4);
+                else if (room < reserve + ps5_evict_band()) cap = 512, short_now = true;
+            }
+            if (ui_like) {
+                if (short_now) {
+                    static std::atomic<uint64_t> n_ui{0};
+                    const uint64_t n = ++n_ui;
+                    if (n <= 3 || n % 200 == 0)
+                        logf("vk: memory short, an interface-like texture %ux%u x%u levels kept whole (%llu so far, UI1)", x.width,
+                             x.height, x.levels, (unsigned long long)n);
+                }
+                short_now = false;
+            }
+            while (short_now && x.skip + 1 < x.levels && (std::max(x.width, x.height) >> x.skip) > cap) x.skip++, x.pressed = true;
             bool tp_remake = false;   // (TP2)
             if (tp_budget() && !as_target) {
                 std::lock_guard lk(tp_mu);
                 if (const auto it = tp_remaking.find(t->gpu); it != tp_remaking.end()) tp_remake = true, tp_remaking.erase(it);
             }
-            if (!x.pressed && tp_budget() && !as_target && !tp_remake) {   // (TP1)
+            if (!x.pressed && tp_budget() && !as_target && !tp_remake && !ui_like && !in_zone_full_load()) {   // (TP1; UI1; ZONE_FULL_LOAD)
                 static const uint32_t tp_cap = getenv("RX_VK_TEX_FIRST_SMALL_CAP") ? std::max(64, atoi(getenv("RX_VK_TEX_FIRST_SMALL_CAP"))) : 256;
                 const uint64_t f = texture_frame_no();
                 if (tp_frame.exchange(f, std::memory_order_relaxed) != f) tp_bytes.store(0, std::memory_order_relaxed);
@@ -2927,6 +3406,7 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
                     while (x.skip + 1 < x.levels && (std::max(x.width, x.height) >> x.skip) > tp_cap) x.skip++, x.first_small = true;
                     if (x.first_small) {
                         x.pressed = true;
+                        x.small_frame = f;   // (FT1)
                         tp_last_small.store(f, std::memory_order_relaxed);   // (TP5)
                         const uint64_t n = ++tp_small_n;
                         if (n <= 5 || n % 500 == 0)
@@ -2964,6 +3444,18 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         const bool cand = static_shadow_map::candidate(x.type == VK_IMAGE_TYPE_2D, d.format, x.levels, x.layers,
                                                        d.samples, x.width, x.height);
         x.rt_pct = cand ? shadow_map_pct() : 100u;
+#ifdef __PROSPERO__
+        // (2026-11-30, SM1: the guard for RX_VK_SHADOW_MAP_SIZE=100 on the base PS5, the test of whether the 75 % map loses the
+        // shadows near the camera (a building's facade lit up close, shadowed from afar: the user's video). The whole map is 126 MB
+        // more: made whole only while free memory is over the reserve, the band and 640 MB; else at 75 % as before, said once)
+        if (cand && x.rt_pct == 100 && hos_ps5_direct_room() < ps5_tex_reserve() + ps5_evict_band() + (640ull << 20)) {
+            static int told;
+            if (told++ < 4)
+                logf("vk: the static shadow map asked whole (RX_VK_SHADOW_MAP_SIZE=100) but %llu MB free: made at 75 %% (SM1)",
+                     (unsigned long long)(hos_ps5_direct_room() >> 20));
+            x.rt_pct = 75;
+        }
+#endif
         if (x.rt_pct != 100) {
             const uint32_t w = static_shadow_map::side(x.width, x.rt_pct), h = static_shadow_map::side(x.height, x.rt_pct);
             static int logged;
@@ -3196,8 +3688,9 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    const bool ds_new = depth && texture_ds_layouts();   // (DS1: TRANSFER_DST_OPTIMAL -> clear -> DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
     b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.newLayout = ds_new ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = x.image;
     b.subresourceRange = {x.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
@@ -3236,7 +3729,8 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         }
         const float new_depth = nd ? (float)atof(nd) : half ? 1.0f : 0.0f;
         const VkClearDepthStencilValue z{new_depth, 0};
-        vkCmdClearDepthStencilImage(cmd, x.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &b.subresourceRange);
+        vkCmdClearDepthStencilImage(cmd, x.image, ds_new ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL, &z, 1,
+                                    &b.subresourceRange);
         static std::atomic<int> told{0};
         if (new_depth != 0.0f && told.fetch_add(1, std::memory_order_relaxed) < 40)
             logf("vk: new depth image %ux%u starts at depth %g (%s; RX_VK_NEW_DEPTH)", x.width, x.height, new_depth,
@@ -3255,9 +3749,11 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-        b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.oldLayout = ds_new ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+        b.newLayout = ds_new ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
         vkCmdPipelineBarrier2(cmd, &di);
     }
+    x.layout = ds_new ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
     Texture* p = tex.get();
     redirect.done();
     static uint32_t ids;
@@ -3387,6 +3883,7 @@ void texture_begin_recording(VkCommandBuffer upload, uint64_t value) {
     last_barrier_cmd = VK_NULL_HANDLE;
     last_pass_end_cmd = VK_NULL_HANDLE;   // (a new recording: its command buffers start afresh, whatever their handles held)
     up_cmd = upload;
+    up_rec_id = next_rec_id.fetch_add(1, std::memory_order_relaxed);   // (DS1)
     if (value != rec_value) epoch++;   // (a submission's parts check a texture's memory once: nothing is collected between)
     rec_value = value;
     up_used = false;
@@ -3401,6 +3898,40 @@ bool texture_uploads_recorded() {
     memory_table_flush();   // (vk_memory.cpp: the page table's changes, after this recording's mirror copies)
     if (up_used) full_barrier(up_cmd);   // (before the recording that reads them)
     return up_used;
+}
+
+// (DS1, upstream #2705) RX_VK_DS_LAYOUTS=1: depth/stencil targets in DEPTH_STENCIL_ATTACHMENT_OPTIMAL / READ_ONLY_OPTIMAL /
+// TRANSFER_*_OPTIMAL instead of GENERAL always, so the GPU keeps their HTILE (Hi-Z) compression and clears them fast. Off by
+// default until a console run confirms it; off with the parallel replay (its segments record at once: one layout a texture
+// cannot follow them). Read once: a texture's layout is tracked from its first recording on
+bool texture_ds_layouts() {
+    static const bool v = [] {
+        const char* e = getenv("RX_VK_DS_LAYOUTS");
+        bool on = e && atoi(e) != 0;
+        const char* par = getenv("RX_VK_PARALLEL");
+        if (on && par && atoi(par) > 1) {
+            logf("vk: depth/stencil optimal layouts (RX_VK_DS_LAYOUTS) left off: the parallel replay (RX_VK_PARALLEL) is on");
+            on = false;
+        }
+        if (on) logf("vk: depth/stencil targets in their optimal layouts, with fast clears %s (DS1, RX_VK_DS_LAYOUTS=1; "
+                     "RX_VK_DS_FASTCLEAR=0: no LOAD_OP_CLEAR)", texture_ds_fastclear() ? "on" : "off");
+        return on;
+    }();
+    return v;
+}
+bool texture_ds_fastclear() {
+    static const bool v = !getenv("RX_VK_DS_FASTCLEAR") || atoi(getenv("RX_VK_DS_FASTCLEAR")) != 0;
+    return v;
+}
+void texture_transition_layout(VkCommandBuffer cmd, Texture* tex, VkImageLayout target, bool discard) {
+    if (!ds_tracked(tex) || !tex->image || !cmd) return;
+    if (cmd != up_cmd && tex->layout_cmd_rec != up_rec_id) {
+        tex->layout_cmd_rec = up_rec_id;
+        tex->layout_before_cmd = tex->layout;
+    }
+    if (tex->layout == target && !discard) return;
+    emit_layout_barrier(cmd, tex, tex->layout, target, discard);
+    tex->layout = target;
 }
 
 int view_nvn_format(const nvn_tex* t, const nvn_view* v) {
@@ -3480,6 +4011,13 @@ bool texture_kept_since(const Texture* tex, uint64_t from, uint64_t to) {
     return gone_ring_on() && destroy_gens.kept(tex, from, to);
 }
 
+bool texture_alive(uint64_t gpu, const Texture* t, VkImage image) {   // (HUD1, upstream #1464)
+    auto [a, b] = by_gpu.equal_range(gpu);
+    for (auto it = a; it != b; ++it)
+        if (it->second == t) return t->image == image;
+    return false;
+}
+
 uint32_t texture_epoch() {
     return epoch;
 }
@@ -3507,10 +4045,16 @@ bool upload_defer(const Texture& tex) {
     // keep the 40 ms: at 8 the ground's streamed ones waited a frame in ordinary play and it flickered (Discord 2026-11-09)
     static const int64_t remade_ns = (int64_t)(getenv("RX_VK_REMADE_BUDGET_MS") ? atof(getenv("RX_VK_REMADE_BUDGET_MS")) : 0.0) * 1000000;
     static std::atomic<int64_t> st_remade_deferred{0};
-    if (!budget_ns || !upload_defer_ok || tex.uploaded || tex.gpu_written) return false;
+    if (!budget_ns || !upload_defer_ok || tex.uploaded || tex.gpu_written || in_zone_full_load()) return false;
     if (!tex.astc && !(defer_bc && is_bc(tex.format))) return false;
     const int64_t used = frame_upload_ns.load(std::memory_order_relaxed);
-    if (used < budget_ns) {
+    // (2026-12-02, UPLOAD_GPU_CAP: opt-in only, 0 = off by default. At 12/4 in 79.log it deferred 28,001 ordinary
+    // streamed ASTC floor/world textures, flashing them black for 1-2 frames and thrashing destroy_bump(&kPlaceholderTag).)
+    static const int64_t max_gpu_n = getenv("RX_VK_UPLOAD_GPU_N") ? std::max(0, atoi(getenv("RX_VK_UPLOAD_GPU_N"))) : 0;
+    static const int64_t max_gpu_b = (int64_t)(getenv("RX_VK_UPLOAD_GPU_MB") ? std::max(0, atoi(getenv("RX_VK_UPLOAD_GPU_MB"))) : 0) << 20;
+    const bool gpu_full = (max_gpu_n > 0 && frame_astc_uploads.load(std::memory_order_relaxed) >= max_gpu_n) ||
+                          (max_gpu_b > 0 && frame_astc_bytes.load(std::memory_order_relaxed) >= max_gpu_b);
+    if (used < budget_ns && !gpu_full) {
         if (!remade_ns || used < remade_ns) return false;
         {
             std::lock_guard lk(from_memory_mu);
@@ -5258,7 +5802,7 @@ void compact_step(uint64_t completed) {
         Texture* t = f == by_allocation.end() ? nullptr : f->second;   // (none: an image the GPU is not done with)
         const VkImageUsageFlags both = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         bool ok = t && t->image && !t->sparse && t != present_source && t->samples == VK_SAMPLE_COUNT_1_BIT &&
-                  (t->usage & both) == both;
+                  (t->usage & both) == both && !ds_tracked(t);   // (DS1: a tracked depth image stays where it is)
         VkImage image = VK_NULL_HANDLE;
         if (ok) {
             VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};   // (as create() made it)
@@ -5488,6 +6032,9 @@ void texture_complete_writes(uint64_t completed) {
 namespace {
 constexpr uint64_t kQuietRing = 16384;   // (presents: ~9 minutes at 30 fps; older than that, the plain age)
 uint64_t quiet_total = 0;                // (pause presents so far)
+uint64_t zone_event_at = 0;              // (ZP: the present a load's dark run ended at; 0 none yet)
+uint64_t zone_event_run = 0;             // (and how many presents it was)
+uint64_t zone_dark_now = 0;              // (ZP4: the dark run so far, 0 outside one)
 uint64_t quiet_at[kQuietRing];           // (quiet_total as it was at each present, by frame_no)
 }   // namespace
 static uint64_t play_age(uint64_t last) {   // (presents since `last` that drew the scene)
@@ -5500,6 +6047,8 @@ void texture_frame(uint64_t completed) {
     const TraceTimer timed{st_texture_frame_ns};   // (longshot: the frame trace's tex_frame_ms)
     upload_frame_report();
     frame_upload_ns.store(0, std::memory_order_relaxed);
+    frame_astc_uploads.store(0, std::memory_order_relaxed);
+    frame_astc_bytes.store(0, std::memory_order_relaxed);
     if (const int64_t d = st_deferred_frame.exchange(0, std::memory_order_relaxed)) {
         // (the views and descriptor sets resolved to the placeholder this frame go stale, as when textures go: the next frame
         // looks those textures up again, and uploads them. With the ring: a bump for the placeholder alone, which only lookups that
@@ -5531,13 +6080,34 @@ void texture_frame(uint64_t completed) {
         // RX_VK_EVICT_MENU_AGE=1: menu frames age the textures, as before
         static const bool menu_age = env_on("RX_VK_EVICT_MENU_AGE");
         static uint64_t menu_run = 0, menu_logged = 0;
-        const bool in_menu = !menu_age && hos_oot_menu_open();
+        // (2026-12-03, MC1: and the pages opened from the pause menu, the save files' lists: 106.log took the Load list for a load)
+        const bool in_menu = !menu_age && hos_oot_menu_pages();
         if (in_menu) menu_run++;
         else {
             if (menu_run >= 30 && menu_logged++ < 50)
                 logf("vk: %llu presents in the game's pause or panel menu did not age the textures (RX_VK_EVICT_MENU_AGE=1: they did)",
                      (unsigned long long)menu_run);
             menu_run = 0;
+        }
+        {   // (ZP, 2026-11-28) a load: a run of presents with fewer than RX_VK_ZONE_DARK_DRAWS draws (250), no menu up, at least
+            // RX_VK_ZONE_DARK_RUN long (15: half a second at 30), ended by one that draws the scene again. The map's name is not
+            // read on the console (host/hos_main.c builds its readers for the PC's debug tools only), and the pause and panel
+            // menus are told apart by hos_oot_menu_open
+            static const int64_t dark_draws = getenv("RX_VK_ZONE_DARK_DRAWS") ? std::max(1, atoi(getenv("RX_VK_ZONE_DARK_DRAWS"))) : 250;
+            static const uint64_t dark_min = getenv("RX_VK_ZONE_DARK_RUN") ? (uint64_t)std::max(2, atoi(getenv("RX_VK_ZONE_DARK_RUN"))) : 15;
+            static uint64_t dark_run = 0;
+            if (!in_menu && dd >= 0 && dd < dark_draws) {
+                dark_run++;
+            } else {
+                if (!in_menu && dark_run >= dark_min) zone_event_at = frame_no, zone_event_run = dark_run;
+                if (in_menu || dd >= dark_draws) dark_run = 0;
+            }
+            zone_dark_now = dark_run >= dark_min ? dark_run : 0;   // (ZP4: a load under way)
+            zone_dark_active.store(zone_dark_now != 0, std::memory_order_relaxed);
+            if (zone_dark_now || (!in_menu && zone_event_at == frame_no)) {
+                const uint64_t grace = zone_full_frames();
+                if (grace) zone_full_until.store(frame_no + grace, std::memory_order_relaxed);
+            }
         }
         if (in_menu || (!age_always && dd >= 0 && dd < quiet_draws)) {
             quiet_total++, quiet_run++;
@@ -5654,6 +6224,17 @@ void texture_frame(uint64_t completed) {
     }
     bc_scratch_idle();
     compact_step(completed);   // (longshot, RX_VK_COMPACT: while its pass is open nothing of the textures' pool is freed)
+    // (2026-12-02, DEAD_SAFE_PACE) Pace GPU-completed dead texture frees per present (8 normally, 32 under pressure)
+    // and skip the unnecessary recorder-thread drain (rec::DeadSafe) for entries with value > 0 && value <= completed
+    // (already finished on the GPU frames ago; 78.log showed 15-49 ms vkDestroyImageView boundary stalls on turns).
+    static const int dead_cap_base = getenv("RX_VK_DEAD_PER_FRAME") ? std::max(0, atoi(getenv("RX_VK_DEAD_PER_FRAME"))) : 8;
+    int dead_cap = dead_cap_base;
+#ifdef __PROSPERO__
+    if (dead_cap > 0 && (dead.size() > 256 || hos_ps5_direct_room() < (512ull << 20))) dead_cap = std::max(dead_cap, 32);
+#else
+    if (dead_cap > 0 && dead.size() > 256) dead_cap = std::max(dead_cap, 32);
+#endif
+    int dead_freed = 0;
     for (auto it = dead.begin(); it != dead.end();) {
         if (compact.in_pass) break;   // (longshot, RX_VK_COMPACT: nothing is freed while a pass is open; a frame or two)
         if (it->value > completed) {
@@ -5665,10 +6246,20 @@ void texture_frame(uint64_t completed) {
             it = dead.erase(it);
             continue;
         }
-        for (VkImageView v : it->views) vkDestroyImageView(dev.device, v, nullptr);
-        destroy_image(it->image, it->allocation);
-        if (it->buffer) destroy_buffer(it->buffer, it->buffer_alloc);
-        for (VkDeviceMemory m : it->memory) vkFreeMemory(dev.device, m, nullptr);
+        if (dead_cap > 0 && dead_freed >= dead_cap) break;
+        if (it->value > 0) {
+            rec::DeadSafe safe;
+            for (VkImageView v : it->views) vkDestroyImageView(dev.device, v, nullptr);
+            destroy_image(it->image, it->allocation);
+            if (it->buffer) destroy_buffer(it->buffer, it->buffer_alloc);
+            for (VkDeviceMemory m : it->memory) vkFreeMemory(dev.device, m, nullptr);
+        } else {
+            for (VkImageView v : it->views) vkDestroyImageView(dev.device, v, nullptr);
+            destroy_image(it->image, it->allocation);
+            if (it->buffer) destroy_buffer(it->buffer, it->buffer_alloc);
+            for (VkDeviceMemory m : it->memory) vkFreeMemory(dev.device, m, nullptr);
+        }
+        dead_freed++;
         it = dead.erase(it);
     }
     pool_trim();
@@ -6075,7 +6666,87 @@ void texture_frame(uint64_t completed) {
     // chosen in 0.2 (RTX 5070, Ryzen 7 9800X3D). This pass itself runs at every tenth present only (dead_targets.h): on the
     // presents between, dead_targets_sweep above lets them go
     static const uint64_t dead_every = dead_every_presents();
-    if (no_evict || (sweep && frame_no % (dead_targets ? dead_every : 600))) return;
+#ifdef __PROSPERO__
+    // (2026-11-28, ZP1) A map change lets go of the map left behind. A texture went only over the budget, once unused for
+    // 60-300 presents that drew the scene (the load's black ones do not count), and 64 a pass: the last map's textures stayed
+    // well into the next one, free memory fell under the reserve there (lsfg7.log: the Market at 350-560 MB free) and 4,200
+    // of the new map's ASTC textures were made at 128 texels. Now: once a load is over (texture_frame's dark run, above: the
+    // map's name is not read on the console), the new map draws for RX_VK_ZONE_PURGE_AFTER presents (60), touching what it uses; then every texture not
+    // used since it began goes, whatever the budget, RX_VK_ZONE_PURGE_N (256) a pass for the next ~10 s. Only ones made from
+    // the game's memory (uploaded): nothing the GPU drew, which would need writing back. Made again from the game's memory if
+    // it is ever drawn again. RX_VK_ZONE_PURGE=0: off
+    static const bool zp_on = !getenv("RX_VK_ZONE_PURGE") || atoi(getenv("RX_VK_ZONE_PURGE")) != 0;
+    static const uint64_t zp_after =
+        getenv("RX_VK_ZONE_PURGE_AFTER") ? (uint64_t)std::max(10, atoi(getenv("RX_VK_ZONE_PURGE_AFTER"))) : 60;
+    static const size_t zp_n = getenv("RX_VK_ZONE_PURGE_N") ? (size_t)std::max(16, atoi(getenv("RX_VK_ZONE_PURGE_N"))) : 256;
+    // (ZP2, the same day) And the whole map left behind at once, when the load's dark run ends: the new map's first frames,
+    // still black or fading in. Every texture made from
+    // the game's memory and unused for RX_VK_ZONE_FULL_AGE presents (10) goes then, with no cap: the load's own and the new
+    // map's first frames' were all used since, and the last map's not for the whole load. The cost of it (the frees, and any
+    // of them the new map draws later made again) falls where the screen hides it. RX_VK_ZONE_FULL=0: ZP1's pass alone
+    static const bool zp_full_on = !getenv("RX_VK_ZONE_FULL") || atoi(getenv("RX_VK_ZONE_FULL")) != 0;
+    static const uint64_t zp_full_age =
+        getenv("RX_VK_ZONE_FULL_AGE") ? (uint64_t)std::max(3, atoi(getenv("RX_VK_ZONE_FULL_AGE"))) : 10;
+    // (ZP3, lsfg8.log: 340-650 MB let go at each load, the restore at 24 % of the 128-texel ones against 6 %; but a texture or two
+    // the new map shares with the last one and draws a moment later was let go, made again and flashed in. Now the full pass waits
+    // RX_VK_ZONE_FULL_DELAY presents (30: a second) after the load and lets go of what was not used since it ended)
+    static const uint64_t zp_full_delay =
+        getenv("RX_VK_ZONE_FULL_DELAY") ? (uint64_t)std::max(0, atoi(getenv("RX_VK_ZONE_FULL_DELAY"))) : 30;
+    static uint64_t zp_full_at = 0;
+    bool zp_full_now = false;
+    static uint64_t zp_start = 0, zp_from = 0, zp_until = 0, zp_n_done = 0, zp_b_done = 0, zp_room_before = 0;
+    bool zp_now = false;
+    static uint64_t zp_seen = 0;
+    if (zp_on && zone_event_at && zone_event_at != zp_seen) {   // (a load just ended: both passes from here)
+        zp_seen = zone_event_at;
+        if (zp_full_on) zp_full_at = zone_event_at + zp_full_delay;
+        zp_start = zone_event_at, zp_from = zone_event_at + zp_after, zp_until = zp_from + 300;
+        zp_n_done = zp_b_done = 0;
+    }
+    if (zp_on) {
+        if (zp_full_at && frame_no >= zp_full_at) zp_full_now = true, zp_full_at = 0;
+        zp_now = zp_start && frame_no >= zp_from && frame_no < zp_until;
+        if (zp_now && frame_no - zp_from < 10) zp_room_before = hos_ps5_direct_room();
+        if (zp_start && frame_no >= zp_until) {
+            if (zp_n_done)
+                logf("vk: after a load: %llu more textures from before it let go (%llu MB); free memory %llu MB before, %llu "
+                     "now (ZP1)", (unsigned long long)zp_n_done, (unsigned long long)(zp_b_done >> 20),
+                     (unsigned long long)(zp_room_before >> 20), (unsigned long long)(hos_ps5_direct_room() >> 20));
+            zp_start = 0;
+        }
+    }
+    // (2026-11-29, BE1) the band (ps5_evict_band): while free memory is under reserve + band, every pass (BE1b) lets go of
+    // RX_VK_EVICT_BAND_N (12) uploaded textures unused for RX_VK_EVICT_BAND_AGE presents (90: three seconds), oldest first,
+    // 48 MB a pass at most: spread, so no pass is a hitch (yuzu's lesson: collecting at the edge stutters)
+    static const uint64_t be_age = getenv("RX_VK_EVICT_BAND_AGE") ? (uint64_t)std::max(15, atoi(getenv("RX_VK_EVICT_BAND_AGE"))) : 90;
+    static const size_t be_n = getenv("RX_VK_EVICT_BAND_N") ? (size_t)std::clamp(atoi(getenv("RX_VK_EVICT_BAND_N")), 1, 256) : 12;
+    static uint64_t be_n_done = 0, be_b_done = 0, be_passes = 0;
+    const uint64_t be_room = hos_ps5_direct_room();
+    // (BE1b, lsfg12.log: no BE1 pass logged in 9,240 presents, though free memory sat at 850-1020 MB for minutes. This pass runs
+    // at every tenth present only (dead_targets::pass_due, above), so "every third" was every thirtieth; now every pass, and
+    // when it is due and finds nothing a line says why: what the old textures were (BE1b))
+    const bool be_now = ps5_evict_band() && be_room < ps5_tex_reserve() + ps5_evict_band() && !hos_ps5_mem_emergency();
+    {
+        static uint64_t be_armed;
+        if (be_now && be_armed++ == 0)
+            logf("vk: free memory %llu MB, under the reserve and the band (%llu): background eviction armed (BE1b)",
+                 (unsigned long long)(be_room >> 20), (unsigned long long)((ps5_tex_reserve() + ps5_evict_band()) >> 20));
+    }
+    // (2026-11-29, ZP4, after Rekarina 2.0's "room for the next map": a map adds 1.3-1.45 GiB, and the left one's textures went only
+    // after the load (ZP2/ZP3): lsfg12.log arrived at 568 MB free and fell to 419, where new textures are made small. Now, during
+    // the load's dark run, while free memory is under RX_VK_ZONE_LOAD_ROOM_MB (1536), uploaded textures last used at least
+    // RX_VK_ZONE_LOAD_KEEP presents (90) before the load began go, RX_VK_ZONE_LOAD_N (512) a pass: behind the loading screen. The
+    // ones used just before it stay (what the next map may share: ZP3's flashes). RX_VK_ZONE_LOAD=0: off)
+    static const bool zp4_on = !getenv("RX_VK_ZONE_LOAD") || atoi(getenv("RX_VK_ZONE_LOAD")) != 0;
+    static const uint64_t zp4_room =
+        (uint64_t)(getenv("RX_VK_ZONE_LOAD_ROOM_MB") ? std::max(0, atoi(getenv("RX_VK_ZONE_LOAD_ROOM_MB"))) : 3072) << 20;
+    static const uint64_t zp4_keep = getenv("RX_VK_ZONE_LOAD_KEEP") ? (uint64_t)std::max(0, atoi(getenv("RX_VK_ZONE_LOAD_KEEP"))) : 30;
+    static const size_t zp4_n = getenv("RX_VK_ZONE_LOAD_N") ? (size_t)std::clamp(atoi(getenv("RX_VK_ZONE_LOAD_N")), 16, 4096) : 512;
+    const bool zp4_now = zp4_on && zone_dark_now && be_room < zp4_room && !hos_ps5_mem_emergency();
+#else
+    const bool zp_now = false, zp_full_now = false, be_now = false, zp4_now = false;
+#endif
+    if (no_evict || (sweep && !zp_now && !zp_full_now && !be_now && !zp4_now && frame_no % (dead_targets ? dead_every : 600))) return;
     std::vector<std::pair<uint64_t, Texture*>> order;
     order.reserve(textures.size());
     for (auto& kv : textures) order.push_back({kv.second->last_frame, kv.second.get()});
@@ -6370,6 +7041,95 @@ void texture_frame(uint64_t completed) {
         if (by_hold && !overwritten && !obsolete) hold_live += tex->bytes + tex->pad;
     }
 #ifdef __PROSPERO__
+    if (zp_full_now) {   // (ZP2: every uploaded texture unused for zp_full_age presents, at once)
+        std::unordered_set<Texture*> chosen;
+        for (const Evict& e : evict) chosen.insert(e.tex);
+        uint64_t n = 0, b = 0;
+        for (auto& [last, tex] : order) {
+            if (frame_no - last < zp_full_age || last >= zp_start) break;   // (ZP3: used since the load ended: kept)
+            if (tex->gpu_written || tex->released || tex->last_value > completed || chosen.count(tex)) continue;
+            evict.push_back({tex, false, false, false});
+            n++, b += tex->bytes + tex->pad;
+        }
+        logf("vk: a load ended (%llu dark presents): %llu textures from before it let go at once (%llu MB), %llu MB free before (ZP2)",
+             (unsigned long long)zone_event_run, (unsigned long long)n, (unsigned long long)(b >> 20), (unsigned long long)(hos_ps5_direct_room() >> 20));
+    }
+    if (zp_now) {   // (ZP1: the last map's uploaded textures, unused since the new one began; oldest first)
+        std::unordered_set<Texture*> chosen;
+        for (const Evict& e : evict) chosen.insert(e.tex);
+        size_t n = 0;
+        for (auto& [last, tex] : order) {
+            if (n >= zp_n || last >= zp_start) break;
+            if (tex->gpu_written || tex->released || tex->last_value > completed || chosen.count(tex)) continue;
+            evict.push_back({tex, false, false, false});
+            zp_n_done++, zp_b_done += tex->bytes + tex->pad;
+            n++;
+        }
+    }
+    if (be_now) {   // (BE1: the least used, a few a pass, while under the band)
+        std::unordered_set<Texture*> chosen;
+        for (const Evict& e : evict) chosen.insert(e.tex);
+        size_t n = 0;
+        uint64_t b = 0;
+        for (auto& [last, tex] : order) {
+            if (n >= be_n || b >= (48ull << 20) || frame_no - last < be_age) break;
+            if (tex->gpu_written || tex->released || tex->last_value > completed || chosen.count(tex)) continue;
+            evict.push_back({tex, false, false, false});
+            n++, b += tex->bytes + tex->pad;
+        }
+        be_n_done += n, be_b_done += b;
+        static uint64_t be_empty;
+        if (!n && (++be_empty <= 8 || be_empty % 200 == 0)) {   // (BE1b: why nothing went)
+            uint64_t old_n = 0, gw = 0, rel = 0, busy = 0, taken = 0, free_n = 0, old_b = 0;
+            for (auto& [last, tex] : order) {
+                if (frame_no - last < be_age) break;
+                old_n++, old_b += tex->bytes + tex->pad;
+                if (tex->gpu_written) gw++;
+                else if (tex->released) rel++;
+                else if (tex->last_value > completed) busy++;
+                else if (chosen.count(tex)) taken++;
+                else free_n++;
+            }
+            logf("vk: BE1 due, nothing let go (%llu times): free %llu MB; %zu textures, %llu unused for %llu presents (%llu MB): "
+                 "%llu drawn by the GPU, %llu finalized, %llu in flight, %llu chosen already this pass, %llu left (BE1b)",
+                 (unsigned long long)be_empty, (unsigned long long)(be_room >> 20), order.size(), (unsigned long long)old_n,
+                 (unsigned long long)be_age, (unsigned long long)(old_b >> 20), (unsigned long long)gw, (unsigned long long)rel,
+                 (unsigned long long)busy, (unsigned long long)taken, (unsigned long long)free_n);
+        }
+        if (n && (++be_passes == 1 || be_passes % 100 == 0))
+            logf("vk: free memory %llu MB, under the reserve and the band (%llu): %llu textures unused for %llu presents let go in "
+                 "the background so far (%llu MB, %llu passes; BE1)", (unsigned long long)(be_room >> 20),
+                 (unsigned long long)((ps5_tex_reserve() + ps5_evict_band()) >> 20), (unsigned long long)be_n_done,
+                 (unsigned long long)be_age, (unsigned long long)(be_b_done >> 20), (unsigned long long)be_passes);
+    }
+    {   // (ZP4: the left map's textures during the load, above)
+        static uint64_t zp4_load = 0, zp4_n_done = 0, zp4_b_done = 0, zp4_room0 = 0;
+        const uint64_t began = zone_dark_now ? frame_no - zone_dark_now : 0;
+        if (zp4_load && (!zone_dark_now || began != zp4_load)) {   // (the load it worked in is over: its line)
+            if (zp4_n_done)
+                logf("vk: during a load: %llu textures unused since %llu presents before it let go (%llu MB); free memory %llu MB "
+                     "then, %llu now (ZP4)", (unsigned long long)zp4_n_done, (unsigned long long)zp4_keep,
+                     (unsigned long long)(zp4_b_done >> 20), (unsigned long long)(zp4_room0 >> 20),
+                     (unsigned long long)(hos_ps5_direct_room() >> 20));
+            zp4_load = 0, zp4_n_done = zp4_b_done = 0;
+        }
+        if (zp4_now) {
+            if (!zp4_load) zp4_load = began, zp4_room0 = be_room;
+            const uint64_t cutoff = began > zp4_keep ? began - zp4_keep : 0;
+            std::unordered_set<Texture*> chosen;
+            for (const Evict& e : evict) chosen.insert(e.tex);
+            size_t n = 0;
+            for (auto& [last, tex] : order) {
+                if (n >= zp4_n || last >= cutoff) break;
+                if (tex->gpu_written || tex->released || tex->last_value > completed || chosen.count(tex)) continue;
+                evict.push_back({tex, false, false, false});
+                zp4_n_done++, zp4_b_done += tex->bytes + tex->pad;
+                n++;
+            }
+        }
+    }
+#endif
+#ifdef __PROSPERO__
     if (th1_cap) {   // (TH1's counts, for its log line)
         th1_held += th1_held_now;
         if (th1_held_now) th1_capped_passes++;
@@ -6400,7 +7160,20 @@ void texture_frame(uint64_t completed) {
     // The made-again ones skip the budget (tp_remaking). The memory-short restore below leaves first_small ones to this)
     static const uint64_t tp_calm = getenv("RX_VK_TEX_FIRST_SMALL_CALM") ? (uint64_t)std::max(0, atoi(getenv("RX_VK_TEX_FIRST_SMALL_CALM"))) : 3;
     const bool tp_settled = texture_frame_no() >= tp_last_small.load(std::memory_order_relaxed) + tp_calm;
-    if (tp_budget() && tp_settled && hos_ps5_direct_room() > ps5_tex_reserve()) {
+    // (2026-11-30, FT1) The calm never came while walking through a town: 15.log, 500 textures made at 256 texels first and 7-10
+    // of them made again at their own size, so the floor and the walls under Link stayed at a quarter or less of their size
+    // ("low-res floor textures even at full size"). RX_VK_TEX_FIRST_SMALL_PATIENCE=<presents> (opt-in; 30 suggested): a texture on
+    // screen that was made small at least that many presents ago comes back at its own size even while new ones are still being
+    // made small, at most RX_VK_TEX_FIRST_SMALL_BACK_MB a pass as before, and only with more than the reserve free (the memory
+    // guard as before; at its own size an ASTC texture is kept as BC1/BC7, an eighth to a quarter of the decoded size the budget
+    // counts)
+    static const uint64_t tp_patience = getenv("RX_VK_TEX_FIRST_SMALL_PATIENCE") ? (uint64_t)std::max(0, atoi(getenv("RX_VK_TEX_FIRST_SMALL_PATIENCE"))) : 0;
+    if (tp_patience) {
+        static bool said;
+        if (!said) said = true, logf("vk: textures made small first come back at their own size %llu presents later on screen, calm or not "
+                                     "(FT1, RX_VK_TEX_FIRST_SMALL_PATIENCE)", (unsigned long long)tp_patience);
+    }
+    if (tp_budget() && (tp_settled || tp_patience) && hos_ps5_direct_room() > ps5_tex_reserve()) {
         static const uint64_t back = getenv("RX_VK_TEX_FIRST_SMALL_BACK_MB")
                                          ? (uint64_t)std::max(1, atoi(getenv("RX_VK_TEX_FIRST_SMALL_BACK_MB"))) << 20
                                          : tp_budget();
@@ -6411,6 +7184,7 @@ void texture_frame(uint64_t completed) {
         for (auto it = order.rbegin(); it != order.rend() && frame_no - it->first <= 2; ++it) {
             Texture* tex = it->second;
             if (!tex->first_small || tex->gpu_written || tex->released) continue;
+            if (!tp_settled && frame_no < tex->small_frame + tp_patience) continue;   // (FT1: not calm, and not small long enough)
             if (std::any_of(evict.begin(), evict.end(), [&](const Evict& e) { return e.tex == tex; })) continue;
             seen.push_back(tex);
         }
@@ -6435,6 +7209,9 @@ void texture_frame(uint64_t completed) {
         for (auto it = order.rbegin(); it != order.rend() && n < restore_n; ++it) {
             Texture* tex = it->second;
             if (!tex->pressed || tex->first_small || tex->gpu_written || tex->released || tex->last_value > completed) continue;   // (TP6: first_small ones are TP's)
+            // (AC1: an aux map is made whole only over the band too, or it would be made again at 512 at once, and again)
+            if (!(tex->nvn_format >= 0x87 && tex->nvn_format <= 0x94) && hos_ps5_direct_room() < ps5_tex_reserve() + ps5_evict_band())
+                continue;
             if (std::any_of(evict.begin(), evict.end(), [&](const Evict& e) { return e.tex == tex; })) continue;
             evict.push_back({tex, false, false, false});
             n++, ps5_restored_n++;

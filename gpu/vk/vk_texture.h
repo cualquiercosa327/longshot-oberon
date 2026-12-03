@@ -25,6 +25,10 @@ struct Texture {
     VkFormat format = VK_FORMAT_UNDEFINED;   // the image's own format (views may be others of its class)
     VkImageType type = VK_IMAGE_TYPE_2D;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    // (DS1, upstream #2705, RX_VK_DS_LAYOUTS=1) a depth/stencil image's layout as the recordings left it; GENERAL with the switch off
+    VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+    uint64_t layout_cmd_rec = 0;   // (recording id when r.cmd first transitioned layout; guards r.upload ordering)
+    VkImageLayout layout_before_cmd = VK_IMAGE_LAYOUT_GENERAL;
     VkImageUsageFlags usage = 0;
     VkImageCreateFlags create_flags = 0;   // (longshot: as its image was made, for the compaction's copy of it)
     uint32_t width = 1, height = 1, depth = 1, levels = 1, layers = 1;   // the image's (after skip)
@@ -50,6 +54,7 @@ struct Texture {
     bool bc_resized = false;  // (longshot-amd: its BC image is a resized copy, uneven block levels on AMD; vk_texture.cpp)
     bool pressed = false;     // (PS5: made small while memory was short, made again at its own size later; vk_texture.cpp)
     bool first_small = false; // (PS5, TP1: made small because its frame's new texture work was over budget; pressed too)
+    uint64_t small_frame = 0; // (PS5, FT1: the present it was made small at, first_small's)
     int block_w = 1, block_h = 1, bpb = 0;   // the storage's blocks
     // the game's texture
     uint64_t gpu = 0, guest = 0, guest_size = 0;   // storage (GPU address, guest address, bytes)
@@ -151,6 +156,9 @@ void texture_segment_worker(int index);
 int texture_segment_end(int index);
 /// Changes with every submission (a texture touched in it is not checked again in it)
 uint32_t texture_epoch();
+/// (HUD1, from upstream #1464) Whether the texture at gpu is still t, with image as its image: frame generation's HUD copy
+/// reads a picture only while it is
+bool texture_alive(uint64_t gpu, const Texture* t, VkImage image);
 /// Changes whenever a texture is destroyed (pointers to textures kept elsewhere go stale)
 uint64_t texture_destroy_generation();
 /// (2026-11-21) Whether what was resolved to tex at destroy generation `from` still stands at `to`: no texture destroyed in
@@ -227,6 +235,22 @@ uint64_t texture_bytes();
 /// A full memory barrier (all commands, all accesses): what separates dependent work for now
 /// (why: its label in RX_VK_PASS_TIMING's barrier lines)
 void full_barrier(VkCommandBuffer cmd, const char* why = "barrier (other)");
+// ---- (DS1, upstream #2705) depth/stencil images in their optimal layouts (HTILE / Hi-Z compression, fast Z-clears) ----
+/// RX_VK_DS_LAYOUTS=1: on (off by default until a console run confirms it; always off with RX_VK_PARALLEL above 1)
+bool texture_ds_layouts();
+/// RX_VK_DS_FASTCLEAR=0: with the layouts on, a full depth clear stays vkCmdClearAttachments (no LOAD_OP_CLEAR)
+bool texture_ds_fastclear();
+inline bool is_depth_texture(const Texture* t) {
+    return t && (t->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
+}
+/// A depth/stencil texture whose layout is tracked (the switch on)
+inline bool ds_tracked(const Texture* t) { return is_depth_texture(t) && texture_ds_layouts(); }
+/// `want` for a tracked depth/stencil texture, GENERAL for anything else (and for everything with the switch off)
+inline VkImageLayout ds_layout(const Texture* t, VkImageLayout want) { return ds_tracked(t) ? want : VK_IMAGE_LAYOUT_GENERAL; }
+/// Transitions a tracked depth/stencil texture to `target` on `cmd` if its layout differs (a no-op for colour textures,
+/// when already in `target`, and with the switch off). `discard`: oldLayout UNDEFINED (the caller overwrites all of it next).
+/// Never inside a render pass.
+void texture_transition_layout(VkCommandBuffer cmd, Texture* tex, VkImageLayout target, bool discard = false);
 /// Full barriers recorded and left out (RX_VK_BARRIER_DEDUPE_OFF=1: none), since the start
 void barrier_stats(int64_t* made, int64_t* left_out);
 /// (longshot) Set around a draw's sampled-texture lookups (vk_draw.cpp): a new ASTC texture there may wait for a later frame

@@ -192,9 +192,27 @@ static void fps_refresh(void) {
         const uint64_t seen = __atomic_load_n(&movie_seen_at, __ATOMIC_RELAXED);
         if (seen && hos_now_ns() - (int64_t)seen < MOVIE_STALE_NS) v = FPS_MOVIE;
     }
+    /* (2026-11-30, MU1) HOS_MENU_60=1 (opt-in): while the game's pause or panel menu is up (host/oot_menu.c hos_oot_menu_open:
+       updated within the last quarter second), a held 30 (HOS_PERF_30's) goes to 60: the game draws no world behind those
+       menus, so its frames are cheap, and frame generation shows 60 fps frames as they come (PT1). The title's own menu runs
+       at the game's 60 already. As with a movie, the cap follows at each present and comes back to 30 a quarter second
+       after the menu's last update; the game's own limiter and step follow it (realtime_step), so nothing is sped up */
+    static int menu60 = -1;
+    if (menu60 < 0) {
+        menu60 = getenv("HOS_MENU_60") && atoi(getenv("HOS_MENU_60")) != 0;
+        if (menu60) hos_log("vi: the game's pause and panel menus at 60 while the 30 cap holds (MU1, HOS_MENU_60)");
+    }
+    if (menu60 && row == 30 && v == 30) {
+        int hos_oot_menu_open(void);
+        if (hos_oot_menu_open()) v = 60;
+    }
     const int was = fps_now;
     if (v == was) return;
     fps_now = v;
+    if (menu60 && row == 30 && (v == 60 || was == 60)) {
+        hos_log(v == 60 ? "vi: the game's menu is up: 60 for it (MU1)" : "vi: the game's menu is gone: back to the cap 30 (MU1)");
+        return;
+    }
     if (v == FPS_MOVIE && movie_row) hos_log("vi: a movie is playing: the frame rate goes to %d for it (HOS_MOVIE_PACE=0 leaves it)", FPS_MOVIE);
     else if (was == FPS_MOVIE && movie_row) hos_log("vi: the movie is over: back to the game's frame rate cap %d", row);
     else if (v == FPS_UNCAPPED) hos_log("vi: frame rate uncapped: pacing, the game's limiter and its time step follow the frames");

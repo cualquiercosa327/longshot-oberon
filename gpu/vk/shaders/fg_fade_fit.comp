@@ -1,0 +1,134 @@
+#version 450
+// (2026-12-01, FL1/FC1) Frame generation's fade fit (vk_framegen.cpp fade_fit, before the synth of each made frame): how the
+// presented picture relates to the picture before its HUD, and how the new picture before its HUD relates to the last one,
+// as ONE model for the whole picture, so a fade is interpolated evenly instead of pixel by pixel.
+//
+// Why: 47.log's videos. A transition's fade, drawn as a layer after the upscale (presented = T * scene, the scene under it
+// lit: lab1 dump 009, the presented frames black over a lit scene), came out as a patchwork: the HUD layer's per-pixel fit
+// (fg_hud_layer.comp) learns T over several frames and lags a fade, so in one made frame some pixels were "no HUD" (the
+// made scene undimmed), some known (dimmed by the blended T: FS2) and some unknown (the new frame as presented: its
+// brightness, its place). A bright speckled blob of sky beside a dark one: the fragments. And where most pixels were
+// unknown, every made frame was the new frame as presented (the stairs' fade: each made frame 1/6 of the way from the new
+// one), or the fade gate (CG3) made it the frame before: the fade stepped at 30. One model per pair for the whole picture
+// has no patches, and its T between the two frames' at t is the fade's own in-between.
+//
+// Part 1 (FL1, per pair: the frame before's presented over its scene, and this frame's): presented = T * scene + W in
+// linear light, by least squares over a grid of samples, then again over the samples within 0.02 + 5 % of the first fit
+// (the HUD's own pixels and anything not the fade fall out). A black fade: W 0, T falling; a white one: W = 1 - T. Out:
+// T, W, the share of samples that fit, the samples.
+// Part 2 (FC1, a fade the game draws into its scene, or its light changing as a whole): the new scene against the last
+// along the scene's own motion (each sample of the new frame against the frame before where the scene's motion says it
+// was): new = g * last + o in the encoded picture, least squares and again over the samples that fit (Link, people,
+// effects moving on their own fall out). Without the scene's motion (menus, the title) none. Out: g, o, the share that fit,
+// the samples.
+// par (R32UI, 16 x 1, floats as bits): 0-3 this frame's T, W, fit share, samples; 4-7 the frame before's; 8-11 g, o, fit
+// share, samples; 15 the mark 0xFADE0001 (written last: a reader that does not see it ignores the rest)
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform sampler2D shown_prev;
+layout(binding = 1) uniform sampler2D shown_cur;
+layout(binding = 2) uniform sampler2D scene_prev;
+layout(binding = 3) uniform sampler2D scene_cur;
+layout(binding = 4, r32ui) uniform writeonly uimage2D par;
+layout(binding = 5) uniform sampler2D gmv;   // (RG16F at the render size: render pixels toward the frame before)
+layout(push_constant) uniform P { ivec2 size; int step; int game; float sx; float sy; } pc;
+
+shared float r0[256], r1[256], r2[256], r3[256], r4[256];
+shared float s_a, s_b;
+
+float lin1(float v) { return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4); }
+float lum_lin(vec3 c) { return 0.2126 * lin1(c.r) + 0.7152 * lin1(c.g) + 0.0722 * lin1(c.b); }
+float lum_enc(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+
+// the sums of all threads into index 0
+void reduce(uint li) {
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (li < s) {
+            r0[li] += r0[li + s], r1[li] += r1[li + s], r2[li] += r2[li + s], r3[li] += r3[li + s], r4[li] += r4[li + s];
+        }
+        barrier();
+    }
+}
+// y = a x + b from the sums (n, Sx, Sy, Sxx, Sxy); a flat x: a = Sy / Sx, b 0
+vec2 solve(float n, float sx, float sy, float sxx, float sxy) {
+    if (n < 8.0) return vec2(1.0, 0.0);
+    const float den = n * sxx - sx * sx;
+    if (abs(den) < 1e-6 * n * n) return vec2(sx > 1e-4 ? sy / sx : 1.0, 0.0);
+    const float a = (n * sxy - sx * sy) / den;
+    return vec2(a, (sy - a * sx) / n);
+}
+
+// one pair's sample k: x (the model's input), y (its output); false: no sample there
+bool sample_pair(int which, int k, int nx, out float x, out float y) {
+    const ivec2 q = ivec2(k % nx, k / nx) * pc.step + pc.step / 2;
+    if (any(greaterThanEqual(q, pc.size))) return false;
+    if (which == 0) {   // (FL1, this frame: the scene -> as presented)
+        x = lum_lin(texelFetch(scene_cur, q, 0).rgb), y = lum_lin(texelFetch(shown_cur, q, 0).rgb);
+        return true;
+    }
+    if (which == 1) {   // (FL1, the frame before)
+        x = lum_lin(texelFetch(scene_prev, q, 0).rgb), y = lum_lin(texelFetch(shown_prev, q, 0).rgb);
+        return true;
+    }
+    // (FC1: the new scene's pixel against the last one's where the scene's motion says it was)
+    const vec2 p = vec2(q) + 0.5;
+    const vec2 size = vec2(pc.size);
+    const vec2 back = textureLod(gmv, p / size, 0.0).xy * vec2(pc.sx, pc.sy);   // (toward the frame before, output pixels)
+    const vec2 pa = p + back;
+    if (any(lessThan(pa, vec2(1.0))) || any(greaterThan(pa, size - 1.0))) return false;
+    x = lum_enc(textureLod(scene_prev, pa / size, 0.0).rgb), y = lum_enc(texelFetch(scene_cur, q, 0).rgb);
+    return true;
+}
+
+// one pair's model, two rounds; writes par[base .. base + 3]
+void fit(int which, int base, uint li) {
+    const int nx = (pc.size.x + pc.step - 1) / pc.step, ny = (pc.size.y + pc.step - 1) / pc.step;
+    const int total = nx * ny;
+    vec2 ab = vec2(1.0, 0.0);
+    float n_all = 0.0, n_fit = 0.0;
+    for (int pass_i = 0; pass_i < 2; pass_i++) {
+        float n = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+        for (int k = int(li); k < total; k += 256) {
+            float x, y;
+            if (!sample_pair(which, k, nx, x, y)) continue;
+            if (pass_i == 1) {
+                const float pred = ab.x * x + ab.y;
+                if (abs(y - pred) > 0.02 + 0.05 * abs(pred)) continue;
+            }
+            n += 1.0, sx += x, sy += y, sxx += x * x, sxy += x * y;
+        }
+        r0[li] = n, r1[li] = sx, r2[li] = sy, r3[li] = sxx, r4[li] = sxy;
+        reduce(li);
+        if (li == 0u) {
+            const vec2 r = solve(r0[0], r1[0], r2[0], r3[0], r4[0]);
+            s_a = r.x, s_b = r.y;
+            if (pass_i == 0) r0[1] = r0[0];   // (kept for the share below)
+        }
+        barrier();
+        if (pass_i == 0) n_all = r0[1];
+        n_fit = r0[0];
+        ab = vec2(s_a, s_b);
+        barrier();
+    }
+    if (li == 0u) {
+        imageStore(par, ivec2(base, 0), uvec4(floatBitsToUint(ab.x)));
+        imageStore(par, ivec2(base + 1, 0), uvec4(floatBitsToUint(ab.y)));
+        imageStore(par, ivec2(base + 2, 0), uvec4(floatBitsToUint(n_all > 0.0 ? n_fit / n_all : 0.0)));
+        imageStore(par, ivec2(base + 3, 0), uvec4(floatBitsToUint(n_all)));
+    }
+    barrier();
+}
+
+void main() {
+    const uint li = gl_LocalInvocationIndex;
+    fit(0, 0, li);
+    fit(1, 4, li);
+    if (pc.game != 0) fit(2, 8, li);
+    else if (li == 0u) {
+        imageStore(par, ivec2(8, 0), uvec4(floatBitsToUint(1.0)));
+        imageStore(par, ivec2(9, 0), uvec4(floatBitsToUint(0.0)));
+        imageStore(par, ivec2(10, 0), uvec4(floatBitsToUint(0.0)));
+        imageStore(par, ivec2(11, 0), uvec4(floatBitsToUint(0.0)));
+    }
+    if (li == 0u) imageStore(par, ivec2(15, 0), uvec4(0xFADE0001u));
+}

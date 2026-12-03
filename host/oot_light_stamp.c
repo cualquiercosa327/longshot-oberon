@@ -18,6 +18,8 @@
 
 static int lag = -1;
 static volatile long long reads, late_taken, late_left;
+static volatile long long rej_zero, rej_b2, rej_b3_8, rej_newer, rej_other;
+static volatile uint32_t rej_sample_stamp, rej_sample_want;
 
 int hos_oot_light_late(uint32_t stamp, uint32_t want) {
     if (lag < 0) {
@@ -31,9 +33,21 @@ int hos_oot_light_late(uint32_t stamp, uint32_t want) {
     const int ok = lag > 0 && behind >= 1 && behind <= (uint32_t)lag;
     const long long n = __atomic_add_fetch(&reads, 1, __ATOMIC_RELAXED);
     if (ok) __atomic_add_fetch(&late_taken, 1, __ATOMIC_RELAXED);
-    else __atomic_add_fetch(&late_left, 1, __ATOMIC_RELAXED);
+    else {
+        __atomic_add_fetch(&late_left, 1, __ATOMIC_RELAXED);
+        if (stamp == 0) __atomic_add_fetch(&rej_zero, 1, __ATOMIC_RELAXED);
+        else if (behind == 2) __atomic_add_fetch(&rej_b2, 1, __ATOMIC_RELAXED);
+        else if (behind >= 3 && behind <= 8) __atomic_add_fetch(&rej_b3_8, 1, __ATOMIC_RELAXED);
+        else if (behind == 0 || behind > 0xFFFF0000u) __atomic_add_fetch(&rej_newer, 1, __ATOMIC_RELAXED);
+        else __atomic_add_fetch(&rej_other, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&rej_sample_stamp, stamp, __ATOMIC_RELAXED);
+        __atomic_store_n(&rej_sample_want, want, __ATOMIC_RELAXED);
+    }
     if (n % 2000 == 0)
         hos_log("light: %lld records not of the frame before; %lld of them up to %d frame(s) late taken, %lld left out "
-                "(older or newer)", n, late_taken, lag, late_left);
+                "(stamp0=%lld behind2=%lld behind3_8=%lld newer=%lld other=%lld; sample stamp=%u want=%u)",
+                n, late_taken, lag, late_left, rej_zero, rej_b2, rej_b3_8, rej_newer, rej_other,
+                __atomic_load_n(&rej_sample_stamp, __ATOMIC_RELAXED),
+                __atomic_load_n(&rej_sample_want, __ATOMIC_RELAXED));
     return ok;
 }

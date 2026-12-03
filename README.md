@@ -45,7 +45,7 @@ RDNA2-class GPU driven through RADV, Mesa's Vulkan driver, built for the console
 The game's ARM64 code is translated to C ahead of time and compiled for the console's Zen 2 CPU. The game's NVN graphics
 calls are recorded and replayed through Vulkan, and its shaders are translated to SPIR-V. Nothing is emulated at run time.
 
-**The builder.** This repository holds no game files. Its release zip (`longshot-oberon-2.0.0.zip`) carries the source
+**The builder.** This repository holds no game files. Its release zip (`longshot-oberon-3.0.0.zip`) carries the source
 and every tool the build needs, prebuilt for Linux and for Windows: the compiler, Python, the PS5 payload SDK, the graphics
 driver, FFmpeg and the rest. Put your own game file in the unzipped `longshot_oberon` folder and run the builder for your
 system, `bash build.sh` on Linux or WSL, or double-click `build.cmd` on Windows. Both make the same `eboot.bin` from the
@@ -79,44 +79,41 @@ What was taken from Longshot, release by release and PR by PR, is in the [Credit
 ## Status and performance
 
 > [!NOTE]
-> **Locked 30 fps, stable about 99% of the time in Kokiri Forest, Hyrule Field and the Castle Town market.**
-> **Castle Town works.** Long sessions through a dozen areas hold their memory: no low-memory emergencies, no textures
-> gone blurry in the market.
+> **3.0.0: a locked 30, shown at a steady 60 with frame generation.** The game runs at its own locked 30 and AMD FSR 3.1's
+> frame interpolation makes the frame between each two, on the 3D without its HUD; the HUD is laid over whole.
+> **Castle Town works**, long sessions hold their memory: no low-memory emergencies in any of the 3.0.0 test runs.
 
-**2.0.0, the shipped profile** (base PS5, docked 1080p with FSR 3.1 upscaling from 1536×864, from the console's own logs):
+What changed in 3.0.0 and how, with pictures: [RELEASE_VER3_DOC](RELEASE_VER3_DOC/).
+
+**3.0.0, the shipped profile** (`3b`: base PS5, docked 1080p, the 3D at 0.9 (1746×982) upscaled to 1080p by FSR 3.1,
+locked 30 + frame generation to 60; 9 logged runs on the console, Kokiri Forest, Hyrule Field, Kakariko, Castle Town,
+crawlspaces and Poe hunting):
+
+| | Locked 30 (the game's own frames) | Frame generation 60 (what you see) |
+|---|---|---|
+| Frames | 29,441 | 44,416 |
+| Pacing | 92.5% of the 160 five-second play windows at 29.5 fps or above | 97.1% shown 12–17 ms apart (a steady 60 on a 60 Hz TV); 30 late per 1,000 |
+| Hitches | 16.8 frames over 40 ms per 1,000 (2.0.0: 31.6) | the same frames: a game frame that's late is late in both |
+| Made by FSR 3.1 | | 86.5% of the frames between (the rest are clean repeats on camera cuts, menus and loads) |
+| GPU | 17.5 ms a game frame (median; 19.8 at the 90th percentile) of the 33 ms a frame has at 30 | included |
+| Memory | 0 emergencies | 0 emergencies |
+
+Median 1,631 draws a frame in those runs. Routes differ between runs and versions, so compare loosely.
+
+**2.0.0** (same profile without frame generation, 3D at 1536×864):
 
 | Run | Average fps | Frames over 40 ms (per 1,000) | Memory |
 |---|---|---|---|
 | Locked 30, 12 areas by save loads | 29.6 | 31.6 | Heap grows ~24 MB per new area (was ~100–130) |
 | Unlocked, long session | 46.7 (median 46.8, worst 10%: 37.3) | 9.9 | 0 emergencies, lowest free 773 MB |
 
-Against the 1.2.0-era builds on similar routes, unlocked: average fps ~45 → 46.7, frames over 40 ms ~16 → 9.9 per 1,000,
-CPU about 15% lower; textures made small for want of memory in the market 1,800–10,600 a session → 2; lowest free memory
-433–502 → 839 MB. Routes differ between runs, so compare loosely.
-
-The older per-load table below is from the 1.x builds (handheld profile, frame rate left uncapped so the headroom shows;
-with the 30 lock on, any window at 30 fps or above is a steady 30):
-
-| Draws a frame | Average fps (lowest) | 5-second windows under 27 fps |
-|---|---|---|
-| 1,000–1,499 | 48.1 (35.5) | 0 |
-| 1,500–1,999 | 42.8 (32.8) | 0 |
-| 2,000–2,499 | 39.3 (30.9) | 0 |
-| 2,500–2,999 | 33.9 (28.8) | 0 |
-| 3,000+ | 30.6 (26.1) | 1 of 4 |
-
-- 97.9% of all gameplay windows in that run were at 29.5 fps or above, with a per-draw diagnostic still switched on that
-  has since been removed from the shipped settings.
-- **Memory:** lowest free memory 646 MiB, median 1,370 MiB; no emergencies. Since 2.0 the texture reserve keeps 768 MB
-  free for the game.
-- **CPU:** the limit is the renderer's replay of the game's draws, on one thread. It is now **8.4 µs a draw**, down
-  from 12–14 µs at the first boot. The GPU has headroom (about 10 ms a frame on average).
-- **Picture:** since 2.0 the shipped profile is docked 1080p with the 3D drawn at 1536×864 and upscaled to a real 1080p
-  by AMD FSR 3.1, sharpened before the HUD (`2b` in [Premade profiles](#premade-profiles)). The handheld profile (`1-SAFE`)
-  stays the lightest. Native docked 1080p costs 130–450 MB more memory and doesn't raise the frame rate.
-- **Unlocked:** unlocked framerate is an option and some closed-off areas or legacy dungeons can hit 50-60FPS without framegen,
-  however locked 30 with some overhead in case of hitches is a better experience in my subjective opinion.
-  Locked 30 also allows a smoother 2x for 60 via framegen.
+- **CPU:** the limit is still the renderer's replay of the game's draws, on one thread (about 8.4 µs a draw). The GPU has
+  room at 30, which is what frame generation uses.
+- **Picture:** since 3.0 the shipped profile is `3b`: docked 1080p, the 3D at 0.9 and upscaled to a real 1080p by AMD
+  FSR 3.1, sharpened before the HUD, frame generation to 60. `2b` is the same at a raw locked 30, with a light motion
+  blur (`RX_VK_MBLUR`, new in 3.0) so pans don't step. The handheld profile (`1-SAFE`) stays the lightest.
+- **Unlocked:** still an option (`6-POTATO`); some closed-off areas and dungeons hit 50-60 without frame generation, but
+  a locked 30 with frame generation is the better experience in my opinion.
 
 **Known issues**
 - Very rare crashes when entering busy areas - the game could reach an empty slot in its actor job lists. Release 2.0
@@ -124,6 +121,12 @@ with the 30 lock on, any window at 30 fps or above is a steady 30):
 - The first start translates every shader on the console (recorded 1 hour and 30 minutes on PS5 Slim, THIS IS A ONE TIME THING). See [First start](#first-start).
 - Slight hitches can occur during sudden camera turns (180°) when facing a very busy area (a lot of draws). 2.0 draws
   a burst of new textures at low resolution first, which cut real hitches by about a third. Turning in busy areas is now almost 'perfect'.
+- **The first start or two after the shader preparation can show a black title screen.** Press a button and the title
+  menu should come up; if not, close the title and start it again (it can take two or three tries). It doesn't happen
+  again once the cache has been read. Nothing needs to be deleted or rebuilt. The builder prints this at the end too.
+- **Frame generation and glowing effects:** a dead Poe's soul, Navi's halo and some flames can ghost or double on the
+  made frames when they move fast. They're see-through particles with no motion of their own for FSR 3.1 to follow.
+  An experimental fix (`RX_VK_FG_FX=1`) is in the code but off: it made the game judder when a Poe was on screen.
 ---
 
 > [!CAUTION]
@@ -143,17 +146,16 @@ with the 30 lock on, any window at 30 fps or above is a steady 30):
 ### What you need
 
 - **The game:** *LoZ OOT* for NS2, version 1.1.1 (title `0400486024DEC000`,
-  v131072), dumped by yourself as a `.nup` file. Before building, the builder checks:
-  - the title and update inside the `.nup`;
-  - every file the build reads, against the SHA-256 the `.nup` itself holds for it;
-  - the game's program after extraction, against the known 1.1.1 hashes (`main` starts `2591fb99`).
+  v131072), dumped by yourself as a `.nup` file. Since 3.0.0 the builder doesn't hash check the game file by default
+  (it runs with `--skip-hash-check` and says so when it starts): players with good dumps were told theirs was wrong.
+  A damaged dump shows up in the game itself, as crashes or wrong pictures. These are the hashes of a good one:
  
   MD5:e5b85cea14686c5c6c75d05d57cb78a3
   SHA-256:a6c3a78cc8eae635b70c8cf8c4871685fa1fb204279169f30efbb62ab9e98be5
 
-  Other versions are not tested (`--skip-hash-check` builds anyway, at your own risk). If the builder reports
-  re-reads, or a file fails its hash only now and then, the PC's memory is returning wrong bytes: test it (MemTest86) and
-  turn off memory overclocking (XMP/EXPO) before trusting a build (Including this because my own RAM was going bad while working on this)
+  Other versions are not tested. If builds fail in random places or the game crashes where it didn't before, the
+  PC's memory may be returning wrong bytes: test it (MemTest86) and turn off memory overclocking (XMP/EXPO) before
+  trusting a build (Including this because my own RAM was going bad while working on this)
 - **The console:** a **base PS5** (disc or digital) on a jailbroken firmware with a homebrew environment (kstuff,
   elfldr, ShadowMountPlus) and an FTP server (ftpsrv). The Pro has more memory and native mesh shaders; this port does
   not target it. FALLBACK MESH SHADERS AS COMPUTE SHADERS ARE USED HERE, BUT THERE IS A MECHANISM THAT SHOULD ALLOW PRO TO USE NATIVE SHADERS.
@@ -163,15 +165,15 @@ with the 30 lock on, any window at 30 fps or above is a steady 30):
 
 ### Build the title
 
-1. Download the release zip (`longshot-oberon-2.0.0.zip`) from the [Releases](../../releases) page. On plain Windows,
+1. Download the release zip (`longshot-oberon-3.0.0.zip`) from the [Releases](../../releases) page. On plain Windows,
    skip to [Build on Windows](#build-on-windows-no-wsl).
 2. Unzip it **inside Linux or WSL** (your Linux home folder, not a Windows drive: it builds several times faster there).
    On WSL, open *Ubuntu* and run:
    ```bash
    cd ~
-   cp /mnt/c/Users/<you>/Downloads/longshot-oberon-2.0.0.zip .
+   cp /mnt/c/Users/<you>/Downloads/longshot-oberon-3.0.0.zip .
    sudo apt install -y unzip    # if unzip is missing
-   unzip longshot-oberon-2.0.0.zip
+   unzip longshot-oberon-3.0.0.zip
    cd longshot_oberon
    ```
 3. Build, giving it your game file (a Windows path is under `/mnt/<drive>/`):
@@ -216,6 +218,11 @@ The title closes itself when it's done, because the translation's memory isn't g
 play. Later starts load from the cache. The cache is rebuilt only when a build changes the shader translator, and each
 build prints its stamp (`2ad58d0865030a27`, unchanged since 1.2.0: a cache prepared by 1.2.0 stays valid).
 
+The first start or two after that can show a **black title screen**: right after the cache is built the console reads it
+for the first time, and the title screen can finish loading before its background has. Press a button and the title
+menu should come up; if not, close the title and start it again (it can take two or three tries). Loading a save on
+these first starts can also be slower than usual. It's back to normal after that, and nothing needs to be deleted.
+
 Coming from the old `PPSA99024` Hookshot folder? Move its `cache/` into `PPSA93339/` and you keep the prepared shaders.
 Then rename `hookshot_env.txt` to `longshot_env.txt`: this build reads only the new name.
 
@@ -250,12 +257,13 @@ follow your button bindings.
 Two text files beside `eboot.bin` hold the settings. Edit them on the console over FTP.
 
 - **`longshot_options.ini`**: the in-game menu's options (upscaler, FOV, controls, button prompts…). The shipped one is the
-  tested setup: FSR 3.1 (`dlss=3`) with the Lanczos output filter, field of view 100, PS5 prompts, anisotropic filtering 4×,
-  console-level shadows (`memory_budget=1`). The resolution and the handheld/docked profile are set by `longshot_env.txt`,
+  setup 3.0.0 was tested with: FSR 3.1 (`dlss=3`), frame generation on (`frame_generation=2`), field of view 100, PS5
+  prompts, the FPS counter off. The resolution and the handheld/docked profile are set by `longshot_env.txt`,
   which wins over the ini.
-- **`longshot_env.txt`**: the engine switches, `NAME=value` per line, `#` for comments. The shipped one is the `2b`
-  profile below with the quiet log (`HOS_KLOG=0`). The tested memory and performance values are built into the title
-  since 2.0, so the file only holds what a player would change; a line in it still wins over a built-in value
+- **`longshot_env.txt`**: the engine switches, `NAME=value` per line, `#` for comments. The shipped one is the `3b`
+  profile below with the quiet log (`HOS_KLOG=0`). Since 3.0 the profiles hold every switch the tested setup sets,
+  including the ones whose value differs from the code's own default, so nothing silently changes when you swap
+  profiles; the lines you can change to taste are marked "yours". A line in the file wins over a built-in value
   (`NAME=0` turns one off).
 
 ### Premade profiles
@@ -263,26 +271,26 @@ Two text files beside `eboot.bin` hold the settings. Edit them on the console ov
 The easiest way to set up `longshot_env.txt` is to pick one of the ready-made profiles in
 **[PREMADE-PROFILES](PREMADE-PROFILES/)**: download it, rename it to `longshot_env.txt` and copy it into
 `/data/homebrew/PPSA93339/`, replacing the old one (the builder never overwrites an existing `longshot_env.txt`). All of them
-share the same tested memory and performance settings; they differ only in resolution, the frame-rate lock and frame
-generation.
+share the same tested memory and performance settings; they differ only in resolution, the frame-rate lock, the menus at 60
+and frame generation.
 
 | Profile | Handheld / docked | Game output → TV | 3D drawn at | FSR 3.1 | Frame rate |
 |---|---|---|---|---|---|
 | [`1-SAFE-handheld-30`](PREMADE-PROFILES/1-SAFE-handheld-30.txt) | Handheld | 1080p | 1536×864 | Anti-aliasing | Locked 30 |
 | [`2-docked-1080p-30`](PREMADE-PROFILES/2-docked-1080p-30.txt) | Docked | 1080p → 1080p | 1920×1080 | Anti-aliasing | Locked 30 |
 | [`3-docked-1080p-60-framegen`](PREMADE-PROFILES/3-docked-1080p-60-framegen.txt) | Docked | 1080p → 1080p | 1920×1080 | Anti-aliasing | Locked 30, 60 shown with frame generation |
-| [`2b-docked-1080p-fsr-upscaled-30`](PREMADE-PROFILES/2b-docked-1080p-fsr-upscaled-30.txt) | Docked | 1080p → 1080p | 1536×864 | Upscaling to 1080p | Locked 30 |
-| [`3b-docked-1080p-fsr-upscaled-60-framegen`](PREMADE-PROFILES/3b-docked-1080p-fsr-upscaled-60-framegen.txt) | Docked | 1080p → 1080p | 1536×864 | Upscaling to 1080p | Locked 30, 60 shown with frame generation |
+| [`2b-docked-1080p-fsr-upscaled-30`](PREMADE-PROFILES/2b-docked-1080p-fsr-upscaled-30.txt) | Docked | 1080p → 1080p | 1746×982 (0.9) | Upscaling to 1080p | Locked 30, motion blur |
+| [`3b-docked-1080p-fsr-upscaled-60-framegen`](PREMADE-PROFILES/3b-docked-1080p-fsr-upscaled-60-framegen.txt) **(shipped)** | Docked | 1080p → 1080p | 1746×982 (0.9) | Upscaling to 1080p | Locked 30, 60 shown with frame generation |
 | [`4-docked-1440p-fsr-upscaled-30`](PREMADE-PROFILES/4-docked-1440p-fsr-upscaled-30.txt) | Docked | 1440p → 1440p | 1920×1080 | Upscaling to 1440p | Locked 30 |
 | [`5-docked-1440p-fsr-upscaled-60-framegen`](PREMADE-PROFILES/5-docked-1440p-fsr-upscaled-60-framegen.txt) | Docked | 1440p → 1440p | 1920×1080 | Upscaling to 1440p | Locked 30, 60 shown with frame generation |
 | [`6-POTATO-test-unlocked-target60`](PREMADE-PROFILES/6-POTATO-test-unlocked-target60.txt) | Handheld | 1080p | 1152×648 | Upscaling to 1536×864 | Unlocked, aiming at a native 60 |
 | [`RISKY-docked-1440p-native-30`](PREMADE-PROFILES/RISKY-docked-1440p-native-30.txt) | Docked | 1440p → 1440p | 2560×1440 | Anti-aliasing | Locked 30 |
 | [`VERY-RISKY-docked-1440p-native-60-framegen`](PREMADE-PROFILES/VERY-RISKY-docked-1440p-native-60-framegen.txt) | Docked | 1440p → 1440p | 2560×1440 | Anti-aliasing | Locked 30, 60 shown with frame generation |
 
-- **2b** is the shipped default and the setup 2.0 was tested with (logs over many long sessions). **SAFE** is the lightest:
+- **3b** is the shipped default and the setup 3.0 was tested with; **2b** is the same at a raw locked 30. **SAFE** is the lightest:
   the game's handheld profile, its last step to the 1080p screen done by the Lanczos filter. The docked profiles draw more and look sharper on a TV, and use more memory (about 130-450 MB at 1080p).
-- **2b / 3b** draw the 3D at SAFE's size (1536×864), and FSR 3.1 upscales it to a real 1080p instead of the Lanczos filter
-  stretching it: sharper on a TV, with a native 1080p HUD, for about SAFE's memory plus the 1080p output buffers. See
+- **2b / 3b** draw the 3D at 0.9 of 1080p (1746×982; 1536×864 in 2.0), and FSR 3.1 upscales it to a real 1080p instead of
+  the Lanczos filter stretching it: sharper on a TV, with a native 1080p HUD, for much less memory than native 1080p. See
   [Status and performance](#status-and-performance) for its numbers.
 - **FSR 3.1 runs in every profile.** Where the 3D is drawn at the output's size it is the game's anti-aliasing; where it is
   drawn smaller, FSR 3.1 also upscales it, rebuilding detail from several frames: the FSR-upscaled 1440p profiles look
@@ -294,8 +302,11 @@ generation.
   by the CPU's work per draw, not by resolution, so 60 holds in light places (interiors, dungeons) while Hyrule Field,
   Castle Town and Kakariko run about 35-48 and judder between 30 and 60 on a 60 Hz TV.
 - **On a 1080p TV**, the 1080p profiles are the better choice: the TV would scale a 1440p signal back down.
-- **Frame generation** in these profiles is Longshot's built-in one (`RX_VK_FRAMEGEN=1`, `RX_VK_MIHAWKGEN=0`), from a locked
-  30 to 60 shown: far less ghosting than MihawkGen. FSR's frame generation is not used: it breaks the HUD and ghosts.
+- **Frame generation** in these profiles is AMD FSR 3.1's frame interpolation (`RX_VK_FRAMEGEN=1`, `RX_VK_FSR_FG=1`), from a
+  locked 30 to 60 shown. It works on the 3D without its HUD and lays the HUD over whole (`RX_VK_FG_HUD=1`), so text and
+  icons stay sharp; speech bubbles and pickups slide with their own motion. MihawkGen is off (`RX_VK_MIHAWKGEN=0`).
+- **The raw 30 profiles** keep the menus at 30 (`HOS_MENU_60=0`) and add a light motion blur (`RX_VK_MBLUR=15`). The blur is
+  in every profile, but it turns itself off while frame generation makes frames.
 
 **Lines you may change** (each profile has them at the top, with a comment):
 
@@ -304,6 +315,10 @@ generation.
 | `HOS_KLOG=0` | Quiet log, worth 1–2%. Set it to 1 when you want a log to send with a problem (read via the kernel logger) |
 | `HOS_PERF_30=1` | Locked, evenly paced 30: each frame shown for exactly two refreshes. `0`: unlocked |
 | `RX_VK_UP_SHARPEN=15` | Sharpening of the 3D before the HUD, 0–100 |
+| `RX_VK_FRAMEGEN=1` | Frame generation to 60 on (`0`: off). Needs `HOS_PERF_30=1` |
+| `HOS_MENU_60=1` | The pause menu, the map and the quick menus at the game's own 60 (`0`: at 30 like the rest) |
+| `RX_VK_MBLUR=15` | Motion blur on the 3D, 0–100 (`0`: off). Only on the raw 30: it turns itself off with frame generation |
+| `HOS_HANDHELD_LOD=1`, `HOS_HANDHELD_FOLIAGE=1`, `HOS_HANDHELD_FOG=1` | The game's handheld LOD start distance, foliage and volume fog resolution, used docked too for GPU and memory room (`0`: the docked ones) |
 | `HOS_RES_SCALE` | The 3D's size as a share of the output (`1`: the output's size; `0.75`: FSR 3.1 upscales from 75%) |
 | `#HOS_SPRINT=0`, `#HOS_SPRINT_TOGGLE=0` | Remove the `#` to turn Sprint off, or to sprint only while L3 is held |
 | `RX_VK_LIGHT_CAP=0` | Keep it at 0: any other value makes water reflections flash in long sessions (see [Known issues](#status-and-performance)) |
@@ -418,7 +433,8 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
 
 - `build.sh` and the bundled `deps/`. A self-contained clang/lld 18, Python 3.12 with the build's packages, and every
   PS5 library prebuilt, so a build needs nothing from the PC but bash and coreutils.
-- It checks the game file (title, update and the hash of every file it reads) and lifts the game with Longshot's hot list. It makes the shader list and
+- It can check the game file (title, update and the hash of every file it reads; skipped by default since 3.0, see
+  [What you need](#what-you-need)) and lifts the game with Longshot's hot list. It makes the shader list and
   the PS5 button prompts from the game's own files, builds with the console profile and ThinLTO, and lays out the title
   with the shipped settings and mods.
 - Checked against the development build: from the same `.nup`, the builder produces identical game code, an identical
@@ -474,7 +490,7 @@ The [release zip](#build-the-title) is this repository plus `deps/`. To build fr
 git clone https://github.com/rimidalv333/longshot-oberon.git
 cd longshot-oberon
 # take deps/ from the release zip of the same version (it holds the Linux and the Windows tools):
-unzip -q ../longshot-oberon-2.0.0.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
+unzip -q ../longshot-oberon-3.0.0.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
 bash build.sh /path/to/oot.nup    # or, on Windows, build.cmd
 ```
 

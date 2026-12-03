@@ -1,0 +1,29 @@
+#version 450
+// (2026-12-03, LENS_FG1) Stamps stationary screen-space motion (0, 0) and near-plane depth onto pixels modified
+// by OoT's Lens of Truth eye pass (0xd547af983903a518). This keeps the purple eye ring & bright sparkles locked
+// cleanly in place for both the temporal upscaler and AMD FSR 3.1 FI, while FSR 3.1's own depth disocclusion
+// rejects ghost rings on the 60 fps moving 3D room right up to the eye border.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D lens_before;
+layout(binding = 1) uniform sampler2D lens_after;
+layout(binding = 2, r32f) uniform writeonly image2D depth_out;
+layout(binding = 3, rg16f) uniform writeonly image2D motion_out;
+layout(push_constant) uniform P {
+    ivec2 size;
+    float thresh;
+    float near_depth;
+} pc;
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, pc.size))) return;
+    const vec2 uv = (vec2(g) + 0.5) / vec2(pc.size);
+    const vec3 b = textureLod(lens_before, uv, 0.0).rgb;
+    const vec3 a = textureLod(lens_after, uv, 0.0).rgb;
+    if (any(isnan(a)) || any(isnan(b))) return;
+    const vec3 d = abs(a - b);
+    const float diff = max(d.r, max(d.g, d.b));
+    if (diff > pc.thresh) {
+        imageStore(motion_out, g, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(depth_out, g, vec4(pc.near_depth, 0.0, 0.0, 0.0));
+    }
+}

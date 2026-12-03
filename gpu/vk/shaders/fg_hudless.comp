@@ -1,0 +1,35 @@
+#version 450
+// (HUD1, from upstream's fg_hud.comp, #1464 / #1538) The renderer's own frame interpolation's HUD-less frame: the game's
+// frame as fg_copy cropped it, with the picture from before the HUD (copied just after the gameplay upscale wrote it,
+// framegen_hud_before) wherever the game drew its HUD over the picture after. Where nothing was drawn over it, the frame's
+// own pixel to the bit; under the HUD the copy, encoded as the frame is (sRGB; pq: the native HDR picture, encoded
+// already). The interpolation then never sees a HUD, and this frame's HUD is laid over each made frame after
+// (fg_hud_layer.comp, fg_hud_composite.comp).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D frame;    // the game's frame as fg_copy cropped it (RGBA8)
+layout(binding = 1) uniform sampler2D before;   // the picture as the upscale left it, before the HUD
+layout(binding = 2) uniform sampler2D after;    // the picture as presented, the HUD on it
+layout(binding = 3, rgba8) uniform writeonly image2D hudless;   // the picture before the HUD, cropped as the frame
+// (2026-12-03, FX1) the frame's additive effects (fx_mask.comp, render size, over the whole picture): carried in the HUD-less
+// picture's alpha, 0 where an effect lit the pixel, for fg_hud_composite.comp. pc.pq bit 1: a mask was made this frame (else
+// this binding is any picture and every alpha stays 1, as before); bit 0: the native HDR picture
+layout(binding = 4) uniform sampler2D fx;
+layout(push_constant) uniform P { ivec2 offset; ivec2 size; int pq; } pc;
+float srgb1(float v) {
+    v = clamp(v, 0.0, 1.0);
+    return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+vec3 srgb(vec3 v) { return vec3(srgb1(v.r), srgb1(v.g), srgb1(v.b)); }
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, pc.size))) return;
+    const ivec2 q = g + pc.offset;
+    const vec3 scene = texelFetch(before, q, 0).rgb, drawn = texelFetch(after, q, 0).rgb;
+    const vec3 shown = texelFetch(frame, g, 0).rgb;
+    float alpha = 1.0;
+    if ((pc.pq & 2) != 0) {   // (FX1)
+        const vec2 uv = (vec2(q) + 0.5) / vec2(textureSize(before, 0));
+        if (textureLod(fx, uv, 0.0).r > 0.25) alpha = 0.0;
+    }
+    imageStore(hudless, g, vec4(scene == drawn ? shown : ((pc.pq & 1) != 0 ? clamp(scene, 0.0, 1.0) : srgb(scene)), alpha));
+}

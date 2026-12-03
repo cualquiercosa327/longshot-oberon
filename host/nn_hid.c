@@ -748,6 +748,7 @@ static volatile int sprint_pad_down;   /* (pads_read: L3 held at the last read o
 uint64_t hos_sprint_input(uint64_t buttons, int on, int down, int l3, int toggle, int reset, int blocked);
 enum { SPRINT_BLOCKED = 1, SPRINT_AWAY = 2, SPRINT_PAUSE = 4 };   /* (its blocked: host/oot_sprint.c's) */
 
+volatile int hos_dump_pad_presses;   /* (DP1: pads_read counts the L1 + R1 + R3 chord's presses) */
 static void pads_read(uint64_t *buttons, int32_t stick[4]) {
     static int64_t next_read, retry[XUSER_MAX_COUNT];
     static int was_connected[XUSER_MAX_COUNT];
@@ -834,6 +835,16 @@ static void pads_read(uint64_t *buttons, int32_t stick[4]) {
         }
     }
     InterlockedExchange(&pad_raw_now, (LONG)raw);
+    {   /* (2026-11-30, DP1) L1 + R1 + R3 pressed together: a press counted for gpu/vk/vk_replay.cpp, which dumps the next frame
+           when RX_VK_DUMP_PAD=1 (a frame dump where the player stands, no FTP and no timing; the console's dump guard holds it to
+           160 MB). Counted whatever the switch says; nothing reads it without it */
+        extern volatile int hos_dump_pad_presses;
+        static int chord_was;
+        const uint64_t dc = 1ULL << HOS_PAD_LSHOULDER | 1ULL << HOS_PAD_RSHOULDER | 1ULL << HOS_PAD_RSTICK;
+        const int down = (raw & dc) == dc;
+        if (down && !chord_was) __atomic_add_fetch(&hos_dump_pad_presses, 1, __ATOMIC_RELAXED);
+        chord_was = down;
+    }
     /* Back and Start together open the Insert menu (gpu/vk/vk_menu.cpp, for pads whose Home button the system
        keeps): they reach the game only one at a time */
     const uint64_t chord = 1ULL << HOS_PAD_BACK | 1ULL << HOS_PAD_START;

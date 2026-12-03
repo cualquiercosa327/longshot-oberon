@@ -1,0 +1,81 @@
+#version 450
+// (2026-11-30, FV1) Frame generation's measuring mode (vk_framegen.cpp, RX_VK_FG_VALIDATE=1). The game runs at its own 60; every
+// other game frame is held back as the truth, frame generation makes it from the frames on either side, and this compares the
+// two. mode 0: the frame's counts zeroed (slots 0-7); mode 1: compared on every 2nd pixel each way, one atomic add per group;
+// mode 2: the made frame, the truth and the frame before kept (k0-k2) when this frame is worse than the worst kept (slot 8);
+// mode 3: the worst's score and frame (slots 8, 9); mode 4: the worst forgotten (a new window).
+// slots: 0 the made frame's error sum (0-255 a sample, the largest channel's), 1 a plain repeat's (the frame before against the
+// truth), 2 the made frame's bad samples (error over 24), 3 a repeat's, 4 the samples, 5 the samples where the made frame is
+// not the frame before (0: the confidence gate repeated it), 8 the worst kept's bad samples, 9 its frame
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D made;
+layout(binding = 1) uniform sampler2D truth;
+layout(binding = 2) uniform sampler2D prevf;
+layout(binding = 7) uniform sampler2D curf;              // (FV2: the frame after, kept with the worst)
+layout(binding = 3, r32ui) uniform uimage2D stat;
+layout(binding = 4, rgba8) uniform writeonly image2D k0;
+layout(binding = 5, rgba8) uniform writeonly image2D k1;
+layout(binding = 6, rgba8) uniform writeonly image2D k2;
+layout(binding = 8, rgba8) uniform writeonly image2D k3;
+// (2026-11-30, FV3) mode 5: the four frames (before, made, truth, after) at 1/pc.scale of their size, side by side in one image
+// (before | made over truth | after), written every scored frame; the CPU keeps those its counts call bad (vk_framegen.cpp)
+layout(binding = 9, rgba8) uniform writeonly image2D mosaic;
+layout(push_constant) uniform P { ivec2 size; int mode; uint frame; int scale; } pc;
+shared uint s[6];
+float gapv(vec3 a, vec3 b) { const vec3 d = abs(a - b); return max(d.r, max(d.g, d.b)) * 255.0; }
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    const uint li = gl_LocalInvocationIndex;
+    if (pc.mode == 0 || pc.mode == 4) {
+        if (g.y == 0 && g.x < 16) {
+            const bool mine = pc.mode == 0 ? g.x < 8 : (g.x == 8 || g.x == 9);
+            if (mine) imageStore(stat, ivec2(g.x, 0), uvec4(0u));
+        }
+        return;
+    }
+    if (pc.mode == 3) {
+        if (g == ivec2(0)) {
+            const uint bad = imageLoad(stat, ivec2(2, 0)).r;
+            if (bad > imageLoad(stat, ivec2(8, 0)).r) {
+                imageStore(stat, ivec2(8, 0), uvec4(bad));
+                imageStore(stat, ivec2(9, 0), uvec4(pc.frame));
+            }
+        }
+        return;
+    }
+    if (pc.mode == 5) {   // (g: a pixel of one small frame; z its 2x2 quadrant)
+        const ivec2 small = (pc.size + pc.scale - 1) / pc.scale;
+        if (any(greaterThanEqual(g, small * 2))) return;
+        const ivec2 z = g / small, o = g - z * small;
+        const ivec2 c = clamp(o * pc.scale + pc.scale / 2, ivec2(0), pc.size - 1);
+        const int k = z.x + 2 * z.y;
+        const vec3 v = k == 0 ? texelFetch(prevf, c, 0).rgb : k == 1 ? texelFetch(made, c, 0).rgb : k == 2 ? texelFetch(truth, c, 0).rgb
+                                                                                                    : texelFetch(curf, c, 0).rgb;
+        imageStore(mosaic, g, vec4(v, 1.0));
+        return;
+    }
+    if (pc.mode == 2) {
+        if (any(greaterThanEqual(g, pc.size))) return;
+        if (imageLoad(stat, ivec2(2, 0)).r <= imageLoad(stat, ivec2(8, 0)).r) return;
+        imageStore(k0, g, vec4(texelFetch(prevf, g, 0).rgb, 1.0));
+        imageStore(k1, g, vec4(texelFetch(made, g, 0).rgb, 1.0));
+        imageStore(k2, g, vec4(texelFetch(truth, g, 0).rgb, 1.0));
+        imageStore(k3, g, vec4(texelFetch(curf, g, 0).rgb, 1.0));
+        return;
+    }
+    if (li < 6u) s[li] = 0u;
+    barrier();
+    const ivec2 q = g * 2;
+    if (all(lessThan(q, pc.size))) {
+        const vec3 m = texelFetch(made, q, 0).rgb, t = texelFetch(truth, q, 0).rgb, p = texelFetch(prevf, q, 0).rgb;
+        const float em = gapv(m, t), er = gapv(p, t);
+        atomicAdd(s[0], uint(em + 0.5));
+        atomicAdd(s[1], uint(er + 0.5));
+        if (em > 24.0) atomicAdd(s[2], 1u);
+        if (er > 24.0) atomicAdd(s[3], 1u);
+        atomicAdd(s[4], 1u);
+        if (gapv(m, p) > 3.0) atomicAdd(s[5], 1u);
+    }
+    barrier();
+    if (li < 6u && s[li] > 0u) imageAtomicAdd(stat, ivec2(int(li), 0), s[li]);
+}

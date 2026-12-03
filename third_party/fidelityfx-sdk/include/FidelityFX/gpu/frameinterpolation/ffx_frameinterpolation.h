@@ -163,6 +163,43 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
         fGameMvBias = ffxLerp(fGameMvBias, 1.0f, fFrameIndexFactor);
 
         fInterpolatedColor = ffxLerp(ofColor, fInterpolatedColor, ffxSaturate(fGameMvBias));
+
+        // (2026-12-03, FI_OF_GUARD) Dark-aware photometric guard against near-camera see-through / depth-primed
+        // geometry (e.g. close-up faded Link in crawlspaces): its depth injects huge wrong game MVs & false
+        // inpainting over the visible corridor while optical flow cleanly tracks the visible RGB. Hue-only
+        // NormalizedDot3 cannot tell bright vs dark brown walls apart, and fDisoccludedFactor forces fGameMvBias=1.
+        if (FrameIndexSinceLastReset() >= 2 && fPrevColorOF.fBilinearWeightSum > 0.0f && fCurrColorOF.fBilinearWeightSum > 0.0f)
+        {
+            const FfxFloat32x3 dOf      = abs(fPrevColorOF.fRaw - fCurrColorOF.fRaw);
+            const FfxFloat32   eOf      = ffxMax(dOf.r, ffxMax(dOf.g, dOf.b));
+            const FfxBoolean   gmIn     = (fPrevColorGame.fBilinearWeightSum > 0.0f) && (fCurrColorGame.fBilinearWeightSum > 0.0f);
+            const FfxFloat32x3 dGm      = gmIn ? abs(fPrevColorGame.fRaw - fCurrColorGame.fRaw) : FfxFloat32x3(1.0f, 1.0f, 1.0f);
+            const FfxFloat32   eGm      = ffxMax(dGm.r, ffxMax(dGm.g, dGm.b));
+            const FfxFloat32   ofLum    = ffxMax(ofColor.r, ffxMax(ofColor.g, ofColor.b));
+            const FfxFloat32   mvDiffPx = length((gameMv.fMotionVector - ofMv.fMotionVector) * FfxFloat32x2(DisplaySize()));
+
+            // (1) Rescue bi-directional disocclusion / out-of-bounds inpainting with crisp OF when OF matches cleanly
+            const FfxFloat32 inpaintMaxOf = 0.04f + 0.08f * ofLum;
+            if (fInPaintingWeight > 0.0f && eOf < inpaintMaxOf)
+            {
+                const FfxFloat32 rescue = ffxSaturate((inpaintMaxOf - eOf) / (inpaintMaxOf * 0.5f));
+                fInterpolatedColor = ffxLerp(fInterpolatedColor, ofColor, rescue);
+                fInPaintingWeight *= (1.0f - rescue);
+            }
+
+            // (2) Photometrically broken game MV vs clean dark-aware OF match on large MV disagreement
+            const FfxFloat32 maxOfErr = 0.022f + 0.06f * ofLum;
+            if (mvDiffPx > 6.0f && eOf < maxOfErr)
+            {
+                const FfxFloat32 errGap  = eGm - ffxMax(eOf * 2.5f, maxOfErr);
+                const FfxFloat32 trustOf = ffxSaturate(errGap / (0.025f + 0.05f * ofLum)) * ffxSaturate((mvDiffPx - 6.0f) / 10.0f);
+                if (trustOf > 0.0f)
+                {
+                    fInterpolatedColor = ffxLerp(fInterpolatedColor, ofColor, trustOf);
+                    fInPaintingWeight *= (1.0f - trustOf);
+                }
+            }
+        }
     }
 }
 

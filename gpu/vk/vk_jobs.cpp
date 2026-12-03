@@ -56,7 +56,15 @@ std::function<void()> with_failure(std::function<void()> fn, std::function<void(
 }
 
 void worker() {
+#ifdef __PROSPERO__
+    // (2026-12-03, WORKER_PRIO) Keep background pipeline workers at NORMAL priority on PS5 (RX_VK_WORKER_NICE=1: nice 5).
+    // At BELOW_NORMAL (nice 5), workers got preempted mid-build by the 6 game virtual cores while holding shader_mu or while
+    // the Presentation Thread blocked in wait_for(pe->ready), causing 50-101 ms priority-inversion stalls (104.log L4939/L7768/L8177/L8242).
+    static const bool nice_worker = getenv("RX_VK_WORKER_NICE") && atoi(getenv("RX_VK_WORKER_NICE")) != 0;
+    SetThreadPriority(GetCurrentThread(), nice_worker ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL);
+#else
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
     SetThreadDescription(GetCurrentThread(), L"mkw_vk worker");
     ub_thread_off();
     for (;;) {

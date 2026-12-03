@@ -102,5 +102,40 @@ inline void jitter_to_pixels(const float clip[2], unsigned width, unsigned heigh
     out[1] = -clip[1] * 0.5f * (float)height;
 }
 
+/// (2026-12-03, CAM_CUT1) Detects hard camera cuts, room/position teleports, and sudden FOV snaps directly from
+/// this frame's and the previous frame's camera matrices (`reproject = previous * inverse(current)`).
+/// Returns true only on unmistakable discontinuities (> 30 deg single-frame rotation / flip, > 67% screen teleport
+/// at 4 m, or > 35% instant FOV snap) — well above running, Epona, hookshot, or fast stick turns.
+inline bool is_camera_cut(const float reproject[16], const float proj_now[16], const float proj_prev[16]) {
+    // 1. Sudden FOV / projection zoom snap
+    if (proj_now[0] > 0.0f && proj_prev[0] > 0.0f && proj_now[5] > 0.0f && proj_prev[5] > 0.0f) {
+        const float rx = proj_now[0] / proj_prev[0];
+        const float ry = proj_now[5] / proj_prev[5];
+        if (rx > 1.35f || rx < 1.0f / 1.35f || ry > 1.35f || ry < 1.0f / 1.35f) return true;
+    }
+    const float p22 = proj_now[10], p23 = proj_now[11];
+    // 2. Pure rotation cut: reproject far-plane screen centre (0, 0, far_z, 1) -> previous clip space
+    {
+        const float far_z = p23 < 0.0f ? 1.0f : -1.0f;
+        const float fx = reproject[2] * far_z + reproject[3];
+        const float fy = reproject[6] * far_z + reproject[7];
+        const float fw = reproject[14] * far_z + reproject[15];
+        if (!std::isfinite(fw) || fw <= 1e-4f) return true;
+        if (std::fabs(fx / fw) > 0.85f || std::fabs(fy / fw) > 0.85f) return true;
+    }
+    // 3. Position teleport / room cut: reproject a point 4 m ahead of the camera (ndc_z = -p22 + p23 / 4.0)
+    if (std::isfinite(p22) && std::isfinite(p23) && std::fabs(p23) > 1e-6f) {
+        const float nz = -p22 + p23 * 0.25f;
+        if (std::isfinite(nz) && nz >= -1.0f && nz <= 1.0f) {
+            const float mx = reproject[2] * nz + reproject[3];
+            const float my = reproject[6] * nz + reproject[7];
+            const float mw = reproject[14] * nz + reproject[15];
+            if (!std::isfinite(mw) || mw <= 1e-4f) return true;
+            if (std::fabs(mx / mw) > 1.35f || std::fabs(my / mw) > 1.35f) return true;
+        }
+    }
+    return false;
+}
+
 } // namespace mkwvk::dlss_math
 #endif

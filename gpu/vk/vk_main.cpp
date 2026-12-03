@@ -431,6 +431,11 @@ bool create_device() {
     vkGetPhysicalDeviceQueueFamilyProperties(dev.physical, &n, nullptr);
     std::vector<VkQueueFamilyProperties> families(n);
     vkGetPhysicalDeviceQueueFamilyProperties(dev.physical, &n, families.data());
+    for (uint32_t i = 0; i < n; i++)   // (2026-11-29, QF1: is there a transfer-only queue for streaming off the frame? Logged once)
+        logf("vk: queue family %u: %u queue(s), flags %#x (graphics %d, compute %d, transfer %d, sparse %d)", i,
+             families[i].queueCount, (unsigned)families[i].queueFlags, !!(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT),
+             !!(families[i].queueFlags & VK_QUEUE_COMPUTE_BIT), !!(families[i].queueFlags & VK_QUEUE_TRANSFER_BIT),
+             !!(families[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT));
     dev.queue_family = UINT32_MAX;
     for (uint32_t i = 0; i < n && dev.queue_family == UINT32_MAX; i++)
         if ((families[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
@@ -463,6 +468,8 @@ bool create_device() {
         (void)dp;       //  NVIDIA's driver on Windows. RX_VK_PRESENT_QUEUE=1: on)
 #endif
         if (const char* e = getenv("RX_VK_PRESENT_QUEUE")) want = atoi(e) != 0;
+        // (2026-11-30, PQ1: frame generation's copies to the screen on that queue: vk_replay.cpp pq1_present)
+        if (const char* e = getenv("RX_VK_FG_ASYNC_PRESENT"); e && atoi(e) != 0) want = true;
         for (uint32_t i = 0; want && i < n && compute_family == UINT32_MAX; i++)
             if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
                 compute_family = i;
@@ -617,6 +624,15 @@ bool create_device() {
     }
     dev.eds3_polygon = dev.dynamic_state3 && eds3.extendedDynamicState3PolygonMode;
     dev.eds3_clamp = dev.dynamic_state3 && eds3.extendedDynamicState3DepthClampEnable;
+    // (2026-11-30, DC1, a test: RX_VK_EDS3_CLAMP=0 bakes the depth clamp into each pipeline instead of setting it per draw
+    // (vkCmdSetDepthClampEnableEXT). The game asks for the clamp on its shadow cascades' draws, so a caster in front of a cascade's
+    // near plane still casts (Rekarina's notes 2026-11-24/25: without it the gate wall at the drawbridge is sunlit, its real picture
+    // dark); here walls and vines lit up close and shadowed from afar, day and night, the 75 % shadow map and BC7 ruled out. A
+    // dynamic clamp needs the driver to change the depth clip with it at each draw: a test of whether this RADV build does)
+    if (dev.eds3_clamp && getenv("RX_VK_EDS3_CLAMP") && atoi(getenv("RX_VK_EDS3_CLAMP")) == 0) {
+        dev.eds3_clamp = false;
+        logf("vk: the depth clamp in each pipeline, not set per draw (RX_VK_EDS3_CLAMP=0, DC1)");
+    }
     dev.eds3_blend = dev.dynamic_state3 && eds3.extendedDynamicState3ColorBlendEnable &&
                      eds3.extendedDynamicState3ColorBlendEquation && eds3.extendedDynamicState3ColorWriteMask;
     {   // (longshot) the vendor and driver workarounds this device needs: vk_vendor.h, each forced by its RX_VK_ switch
@@ -879,6 +895,20 @@ bool create_swapchain(uint32_t width, uint32_t height) {
         if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
             f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
             fmt = f;
+    {   // (2026-11-30, PQ1b) the compute queue's copy to the screen is a raw vkCmdCopyImage from the RGBA8 picture, so with
+        // RX_VK_FG_ASYNC_PRESENT the window is made RGBA8 where the surface lists it (16.log: "the window's format is not RGBA8").
+        // The formats the surface lists, said once
+        static bool said;
+        if (!said) {
+            said = true;
+            std::string list;
+            for (const auto& f : formats) list += " " + std::to_string((int)f.format) + "/" + std::to_string((int)f.colorSpace);
+            logf("vk: the window's surface lists formats (format/colour space):%s", list.c_str());
+        }
+        if (const char* e = getenv("RX_VK_FG_ASYNC_PRESENT"); e && atoi(e) != 0)
+            for (const auto& f : formats)
+                if (f.format == VK_FORMAT_R8G8B8A8_UNORM && f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) fmt = f;
+    }
     // (longshot) the Insert menu's HDR: a 10-bit HDR10 surface when the display lists one (Windows: "Use HDR" on in its display
     // settings), the picture then written by framegen_hdr. Otherwise the SDR one above, said once
     dev.hdr = false;
@@ -977,6 +1007,9 @@ bool create_swapchain(uint32_t width, uint32_t height) {
         sharing[sharing_n++] = family;
     };
     if (dev.present_queue_supported) share(dev.present_family);
+    // (PQ1, RX_VK_FG_ASYNC_PRESENT=2: the copies on the compute queue even where its family cannot present, the presents on the
+    // graphics queue: the images shared with the compute family all the same)
+    if (dev.present_queue && getenv("RX_VK_FG_ASYNC_PRESENT") && atoi(getenv("RX_VK_FG_ASYNC_PRESENT")) == 2) share(dev.present_family);
     if (dev.presenter_supported) share(dev.presenter_family);   // (the presenter thread's queue)
     if (sharing_n > 1) {   // (presented from another family: no ownership moves)
         ci.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
@@ -1490,6 +1523,22 @@ bool started_up() {
 }
 // (the window's surface made: the presents' own queue kept where its family can present to it, create_device)
 static void choose_present_queue() {
+    {   // (2026-11-30, PQ0) which queue families can present to the window, once: whether the copies to the screen (and frame
+        // generation's) could leave the one graphics queue for a compute one, where they would not wait behind the replay's work
+        static bool said;
+        uint32_t n = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(dev.physical, &n, nullptr);
+        if (!said && dev.surface && n) {
+            said = true;
+            std::string line;
+            for (uint32_t i = 0; i < n && i < 8; i++) {
+                VkBool32 ok = VK_FALSE;
+                const VkResult r = vkGetPhysicalDeviceSurfaceSupportKHR(dev.physical, i, dev.surface, &ok);
+                line += " family " + std::to_string(i) + (r != VK_SUCCESS ? ": not asked" : ok ? ": yes" : ": no") + ";";
+            }
+            logf("vk: presents to the window by queue family:%s (PQ0)", line.c_str());
+        }
+    }
     dev.presenter_supported = false;
     if (dev.presenter_queue) {
         VkBool32 ok = VK_FALSE;

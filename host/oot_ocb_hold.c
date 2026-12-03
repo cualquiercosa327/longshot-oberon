@@ -43,6 +43,22 @@ uint64_t hos_oot_ocb_pick(Ctx *c, uint64_t mgr, uint64_t chosen) {
             hos_log("ocb: off (HOS_OCB_HOLD_MS): the game's own choice of a neighbour to preload at every frame");
     }
     int out = want;
+    /* (2026-12-01, OCB1, upstream Longshot #2900, merged 2026-11-30: "OoT preloads no neighbouring map during play")
+       HOS_OCB_PRELOAD=0 (opt-in here until a console run): the update's automatic choice is none: no neighbouring map is
+       preloaded, the one asked for before is let go, and an area loads when it is entered, behind its fade. Every preloaded
+       map is copied for the renderer and its textures converted, and its loaders take the game's cores: on the base PS5 the
+       memory it holds and the work it does while walking. A direct request (+0x28) and a manager laid out otherwise keep the
+       game's own choice. Upstream's measured cost: an area's black screen up to ~0.4 s longer */
+    static int preload = -1;
+    if (preload < 0) {
+        const char *e = getenv("HOS_OCB_PRELOAD");
+        preload = !(e && e[0] == '0' && !e[1]);
+        if (!preload) hos_log("ocb: no neighbouring map preloaded during play; an area loads behind its fade (OCB1, HOS_OCB_PRELOAD=0)");
+    }
+    if (!preload && oot_ocb_layout(guest_load, c, mgr) && !(guest_load(c, mgr + OCB_DIRECT, 1) & 1)) {
+        ReleaseSRWLockExclusive(&hold_lock);
+        return (uint64_t)0x80000000u;   /* (bit 31: none) */
+    }
     if (hold_ns > 0) {
         const long long refused = hold.refused;
         /* (2026-11-23, HOS_OCB_HOLD_BACK: ReLink 0.7.9.4's rule, only a flip back to the map just let go is held; =0: every

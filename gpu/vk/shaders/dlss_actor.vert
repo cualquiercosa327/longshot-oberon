@@ -25,7 +25,11 @@ layout(push_constant) uniform P {
     uint joints[2], weights[2];
     uint formats;            // (1: the position RGBA16F, else RGB32F; 2 << set: that set's joints RGBA8UI, else RGBA16UI;
                              // 8 << set: a single influence, an R8 weight and an R8UI (2 << set) or R16UI joint;
-                             // 32 << set: two, RG8 weights and RG8UI joints; 128 << set: no weight, the joint weighs 1)
+                             // 32 << set: two, RG8 weights and RG8UI joints (or 2/6-bone padded RGBA8);
+                             // 128 << set: no weight, the joint weighs 1;
+                             // 512 << set: three (ACT4: 3/7-bone RGB8 padded to RGBA8 with 0xFF in .w);
+                             // 2048: normalize skinned pos by weight sum (ACT4 fallback);
+                             // 4096: 0-bone rigid mesh (ACT6: implicit bone 0 weight 1, no vertex joint/weight reads))
     uint tolerance;          // (the fragment stage's)
 } pc;
 layout(location = 0) out vec4 before;
@@ -66,19 +70,34 @@ void main() {
                                            : vec4(uintBitsToFloat(vb.w[q]), uintBitsToFloat(vb.w[q + 1u]),
                                                   uintBitsToFloat(vb.w[q + 2u]), 1.0);
     vec3 now = vec3(0.0), then = vec3(0.0);
-    for (uint s = 0u; s < pc.sets; s++) {
-        // A set's influences at any byte offset: four (RGBA8 weights, RGBA8UI or RGBA16UI joints), two (kPair:
-        // RG8 / RG8UI), one (kSingle: R8 / R8UI or R16UI), or one weighing 1 (kSingle | kNoWeight: a rigid model on one bone)
-        const uint n = (pc.formats & (8u << s)) != 0u ? 1u : (pc.formats & (32u << s)) != 0u ? 2u : 4u;
-        const bool byte_joints = (pc.formats & (2u << s)) != 0u, no_weight = (pc.formats & (128u << s)) != 0u;
-        uvec4 j = uvec4(0u);
-        vec4 wt = vec4(0.0);
-        for (uint k = 0u; k < n; k++) {
-            j[k] = byte_joints ? byte_at(vb, pc.joints[s] + k) : short_at(vb, pc.joints[s] + 2u * k);
-            wt[k] = no_weight ? 1.0 : float(byte_at(vb, pc.weights[s] + k)) / 255.0;
+    if ((pc.formats & 4096u) != 0u) {
+        // (2026-12-02, ACT6) 0-bone rigid mesh: implicit bone 0 weighing 1.0, no vertex joint/weight reads
+        skin(Words(pc.bones[0]), uvec4(0u), vec4(1.0, 0.0, 0.0, 0.0), p, now);
+        skin(Words(pc.bones[1]), uvec4(0u), vec4(1.0, 0.0, 0.0, 0.0), p, then);
+    } else {
+        float wsum = 0.0;
+        for (uint s = 0u; s < pc.sets; s++) {
+            // A set's influences at any byte offset: four (RGBA8 weights, RGBA8UI or RGBA16UI joints), three (kTriple:
+            // 3/7-bone RGB8 padded to RGBA8 with 0xFF in .w), two (kPair: RG8 / RG8UI or 2/6-bone padded RGBA8),
+            // one (kSingle: R8 / R8UI or R16UI), or one weighing 1 (kSingle | kNoWeight: a rigid model on one bone)
+            const uint n = (pc.formats & (8u << s)) != 0u ? 1u
+                         : (pc.formats & (32u << s)) != 0u ? 2u
+                         : (pc.formats & (512u << s)) != 0u ? 3u : 4u;
+            const bool byte_joints = (pc.formats & (2u << s)) != 0u, no_weight = (pc.formats & (128u << s)) != 0u;
+            uvec4 j = uvec4(0u);
+            vec4 wt = vec4(0.0);
+            for (uint k = 0u; k < n; k++) {
+                j[k] = byte_joints ? byte_at(vb, pc.joints[s] + k) : short_at(vb, pc.joints[s] + 2u * k);
+                wt[k] = no_weight ? 1.0 : float(byte_at(vb, pc.weights[s] + k)) / 255.0;
+                wsum += wt[k];
+            }
+            skin(Words(pc.bones[0]), j, wt, p, now);
+            skin(Words(pc.bones[1]), j, wt, p, then);
         }
-        skin(Words(pc.bones[0]), j, wt, p, now);
-        skin(Words(pc.bones[1]), j, wt, p, then);
+        if ((pc.formats & 2048u) != 0u && wsum > 1e-4) {
+            now /= wsum;
+            then /= wsum;
+        }
     }
     const vec3 o0 = row(Words(pc.origins[0]), 0u).xyz, o1 = row(Words(pc.origins[1]), 0u).xyz;
     const vec4 clip = camera(0u) * vec4(now + o0, 1.0);

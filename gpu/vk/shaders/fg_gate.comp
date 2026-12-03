@@ -1,0 +1,96 @@
+#version 450
+// (2026-11-30, CG2) Frame generation's confidence gate (vk_framegen.cpp synth_pass_frames), after fg_synth2/3.comp made a frame:
+// they mark each pixel in its alpha: 1 it stood still, 0.5 it moved along a motion both frames agree on, 0 it moved and no
+// motion explained it (the nearer frame's pixel, or a mix of two that differ). Where most of what moved is unexplained, the
+// made frame is a picture neither frame shows: a menu's list scrolling (every row like the next: the search locks onto the
+// wrong one, the text torn in strips), a screen sliding in, a cut the camera's read did not catch. Those frames are the frame
+// before, as it is (one repeat), not torn. The user's 30.log videos.
+// (2026-11-30, CG3) And a fade: the presented picture getting darker or lighter by the same share in each of its four quarters
+// (a transition's fade to or from black, the menu's background dimming, the Song of Time's whitening). Every attempt to make
+// an in-between picture there (FS1-FS7b) left pieces of the undimmed scene in it (31.log's video: a bright, speckled blob of
+// sky beside the cliff in every made frame of the fade). During one the made frame is the frame before: the fade steps at 30
+// for its half second, clean.
+// mode 2: the counts zeroed; mode 3: the presented frames' lumas summed by quarter (every 16th pixel each way); mode 0: the
+// synth's marks counted (every 4th pixel each way, one atomic add per group); mode 1: the frame kept (alpha 1 again) or
+// replaced by the frame before
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform image2D made;
+layout(binding = 1) uniform sampler2D fa;            // (the frame before, as the synth read it)
+layout(binding = 2, r32ui) uniform uimage2D stat;    // (0: moved samples, 1: unexplained; 2-5: the frame before's quarters' luma, 6-9: this frame's)
+layout(binding = 3) uniform sampler2D shown_a;       // (the frames as presented: the frame before and this one)
+layout(binding = 4) uniform sampler2D shown_b;
+layout(push_constant) uniform P { ivec2 size; int mode; float pct; float least; float fade; } pc;
+shared uint s_moved, s_bad;
+shared uint s_q[8];
+float luma(vec3 c) { return dot(c * c, vec3(0.2126, 0.7152, 0.0722)); }   // (near linear light: the encoded value squared)
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    const uint li = gl_LocalInvocationIndex;
+    if (pc.mode == 2) {
+        if (g.y == 0 && g.x < 16) imageStore(stat, ivec2(g.x, 0), uvec4(0u));
+        return;
+    }
+    if (pc.mode == 3) {
+        if (li < 8u) s_q[li] = 0u;
+        barrier();
+        const ivec2 q = g * 16 + 8;
+        if (all(lessThan(q, pc.size))) {
+            const int k = (q.x * 2 >= pc.size.x ? 1 : 0) + (q.y * 2 >= pc.size.y ? 2 : 0);
+            atomicAdd(s_q[k], uint(clamp(luma(texelFetch(shown_a, q, 0).rgb), 0.0, 1.0) * 1024.0 + 0.5));
+            atomicAdd(s_q[4 + k], uint(clamp(luma(texelFetch(shown_b, q, 0).rgb), 0.0, 1.0) * 1024.0 + 0.5));
+        }
+        barrier();
+        if (li < 8u && s_q[li] > 0u) imageAtomicAdd(stat, ivec2(2 + int(li), 0), s_q[li]);
+        return;
+    }
+    if (pc.mode == 0) {
+        if (li == 0u) s_moved = 0u, s_bad = 0u;
+        barrier();
+        const ivec2 q = g * 4 + 1;
+        if (all(lessThan(q, pc.size))) {
+            const float a = imageLoad(made, q).a;
+            if (a < 0.75) {
+                atomicAdd(s_moved, 1u);
+                if (a < 0.25) atomicAdd(s_bad, 1u);
+            }
+        }
+        barrier();
+        if (li == 0u) {
+            if (s_moved > 0u) imageAtomicAdd(stat, ivec2(0, 0), s_moved);
+            if (s_bad > 0u) imageAtomicAdd(stat, ivec2(1, 0), s_bad);
+        }
+        return;
+    }
+    if (any(greaterThanEqual(g, pc.size))) return;
+    const uint moved = imageLoad(stat, ivec2(0, 0)).r, bad = imageLoad(stat, ivec2(1, 0)).r;
+    const float samples = float(((pc.size.x + 2) / 4) * ((pc.size.y + 2) / 4));
+    bool gate = pc.pct < 100.0 && float(moved) >= pc.least * samples && float(bad) * 100.0 >= pc.pct * float(moved);
+    if (!gate && pc.fade > 0.0) {   // (CG3: a fade, each quarter by the same sign and by over pc.fade %)
+        // (2026-11-30, CG5: 33.log's dumps 1 and 4, Link fighting: a sword's flash in the lower left brightened the quarters by
+        // 6, 10, 55 and 11 % and gated: play repeated frames in every fight. A fade changes every quarter by much the same share:
+        // the largest change at most three times the smallest (the water's darkening: 24-27 %; the transitions' 7-60 % frames
+        // that differ more are the unexplained share's, CG2)
+        float ta = 0.0, tb = 0.0, lo = 1e9, hi = 0.0;
+        bool even = true;
+        for (int k = 0; k < 4; k++) {
+            const float a = float(imageLoad(stat, ivec2(2 + k, 0)).r), b = float(imageLoad(stat, ivec2(6 + k, 0)).r);
+            ta += a, tb += b;
+            const float c = abs(b - a) / max(max(a, b), 1.0);
+            lo = min(lo, c), hi = max(hi, c);
+            if (c * 100.0 < pc.fade) even = false;
+            if (k > 0) {
+                const float a0 = float(imageLoad(stat, ivec2(2, 0)).r), b0 = float(imageLoad(stat, ivec2(6, 0)).r);
+                if ((b > a) != (b0 > a0)) even = false;
+            }
+        }
+        const float n = float(((pc.size.x + 7) / 16) * ((pc.size.y + 7) / 16)) * 1024.0;
+        // (2026-12-01, CG3b: the user's 02-12-14 video, a fade to black with the camera panning past a bush: the quarters darkened
+        // by 14-61 % a game frame, the largest 4.4-6.4x the smallest (the bush coming in), so not gated: torn white blobs of Navi
+        // and the sky in the made frames. A darkening, every quarter darker by over pc.fade %, may be uneven up to 8x; a
+        // brightening keeps 3x (the sword's flash: +6/+10/+55/+11 %, 9x))
+        const bool darker = tb < ta;
+        gate = even && hi <= (darker ? 8.0 : 3.0) * lo && max(ta, tb) > 0.004 * n;   // (not both black already)
+    }
+    if (gate) imageStore(made, g, vec4(texelFetch(fa, g, 0).rgb, 1.0));
+    else imageStore(made, g, vec4(imageLoad(made, g).rgb, 1.0));
+}

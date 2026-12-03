@@ -207,6 +207,7 @@ static int commit_units_wait(uintptr_t lo, uintptr_t hi) {
 }
 
 int hos_ps5_unit_backed(uintptr_t addr);
+int hos_ps5_unit_data(uintptr_t addr);
 
 /* Guest memory the game gave back: each whole committed unit in [lo, hi) is unmapped and reserved again, its direct
    memory kept for the next commits; the parts of units only partly inside read as zero. Without it every scene the game
@@ -216,12 +217,20 @@ int hos_ps5_decommit(void *addr, size_t size) {
     const uintptr_t lo = (uintptr_t)addr, hi = lo + size;
     if (!size || !window_reserved || !in_window(lo, hi)) return 0;
     const uintptr_t ulo = (lo + UNIT - 1) & ~(uintptr_t)(UNIT - 1), uhi = hi & ~(uintptr_t)(UNIT - 1);
+    /* (2026-12-02, DECOMMIT_PARTIAL) Partial head/tail units must also be zeroed when swapped out (hos_ps5_unit_data == 1,
+       not just hos_ps5_unit_backed), otherwise a later swap_restore brings back stale non-zero bytes; and a <64 KiB range
+       straddling a unit boundary checks each half independently so a backed half is not skipped. */
     if (ulo >= uhi) {   /* (no whole unit) */
-        if (hos_ps5_unit_backed(lo) && hos_ps5_unit_backed(hi - 1)) memset(addr, 0, size);
+        if (ulo < hi) {
+            if (hos_ps5_unit_data(lo) == 1) memset(addr, 0, ulo - lo);
+            if (hos_ps5_unit_data(ulo) == 1) memset((void *)ulo, 0, hi - ulo);
+        } else if (hos_ps5_unit_data(lo) == 1) {
+            memset(addr, 0, size);
+        }
         return 1;
     }
-    if (lo < ulo && hos_ps5_unit_backed(lo)) memset(addr, 0, ulo - lo);
-    if (uhi < hi && hos_ps5_unit_backed(uhi)) memset((void *)uhi, 0, hi - uhi);
+    if (lo < ulo && hos_ps5_unit_data(lo) == 1) memset(addr, 0, ulo - lo);
+    if (uhi < hi && hos_ps5_unit_data(uhi) == 1) memset((void *)uhi, 0, hi - uhi);
     /* (a run of committed units at a time, not a unit: two system calls a 64 KiB unit under the window's lock were 1.3 s of
        45 while a scene was up, and the game stood still for 1.8 s whenever it gave a large region back) */
     const double t0 = now_ms();
@@ -1385,6 +1394,7 @@ uint64_t hos_ps5_direct_free(void) {
 static int64_t parachute_at = -1;
 static uint64_t parachute_bytes;
 static volatile int mem_emergency, mem_trouble;
+static volatile uint64_t mem_trouble_seq;   /* (2026-12-02, MG_CLEAR: bumped on every hos_ps5_mem_ran_out) */
 int hos_ps5_mem_emergency(void) { return __atomic_load_n(&mem_emergency, __ATOMIC_RELAXED); }
 void (*hos_ps5_before_exit)(void);   /* (the renderer's cache saving: gpu/vk/vk_main.cpp) */
 void hos_ps5_reclaim_ask(void);
@@ -1407,6 +1417,7 @@ static int parachute_drop(const char *why) {
 }
 /* (commit_units_wait and the renderer's operator new: memory ran out just now) */
 void hos_ps5_mem_ran_out(void) {
+    __atomic_fetch_add(&mem_trouble_seq, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&mem_trouble, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&mem_emergency, 1, __ATOMIC_RELEASE);
     parachute_drop("memory ran out");
@@ -1467,7 +1478,17 @@ static void mem_floor_exit(uint64_t room, uint64_t largest, const char *why) {
 static void *mem_guard(void *unused) {
     (void)unused;
     const uint64_t low = env_mb("HOS_PS5_MEM_LOW_MB", 512), floor_b = env_mb("HOS_PS5_MEM_FLOOR_MB", 192);
-    double under_since = 0, roomy_since = 0, last_log = 0;
+    /* (2026-12-02, MG_CLEAR) Previously mem_trouble was only cleared alongside parachute_take() after 10 s above
+       1024 + parachute_bytes (1152 MiB). In long sessions (hitches.log) free direct memory sits cleanly at
+       927-1137 MiB (well above the 512/640 MiB mark, just under 1152 MiB), leaving mem_emergency stuck at 1
+       forever: vk_texture.cpp nuked 450-663 live textures every 2-3 s, causing 150-296 ASTC re-uploads and
+       60-111 ms GPU swait hitches (127/179 slow frames). Clear mem_trouble after 3 s continuously above
+       trouble_clear_b (default max(768 MiB, low*5/4)) with no new allocation failure, while keeping the 128 MiB
+       parachute retake at > 1024 + parachute_bytes for 10 s. HOS_PS5_TROUBLE_CLEAR_MB=0: legacy behavior. */
+    const uint64_t raw_clear = env_mb("HOS_PS5_TROUBLE_CLEAR_MB", 768);
+    const uint64_t clear_b = raw_clear ? (raw_clear > low / 4 * 5 ? raw_clear : low / 4 * 5) : 0;
+    double under_since = 0, roomy_since = 0, clear_since = 0, last_log = 0;
+    uint64_t clear_seq = 0;
     int was_emergency = 0;
     for (;;) {
         sceKernelUsleep(200000);
@@ -1478,7 +1499,20 @@ static void *mem_guard(void *unused) {
         sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 0x10000, &at, &largest);
         const int out = __atomic_load_n(&parachute_at, __ATOMIC_ACQUIRE) < 0 && parachute_bytes;
         if (room < floor_b) parachute_drop("free memory under the floor");
-        /* the emergency: on below the low mark or with the parachute out; off again a quarter above it */
+        /* (MG_CLEAR) exit the stuck emergency once free memory stays comfortably above clear_b with no new failure */
+        if (clear_b && __atomic_load_n(&mem_trouble, __ATOMIC_ACQUIRE)) {
+            const uint64_t seq = __atomic_load_n(&mem_trouble_seq, __ATOMIC_ACQUIRE);
+            if (room >= clear_b) {
+                if (!clear_since || seq != clear_seq) clear_since = t, clear_seq = seq;
+                else if (t - clear_since >= 3000.0 && __atomic_load_n(&mem_trouble_seq, __ATOMIC_ACQUIRE) == seq) {
+                    __atomic_store_n(&mem_trouble, 0, __ATOMIC_RELEASE);
+                    hos_ps5_klog_now("[ps5] memory guard: %llu MiB free for 3 s without a new failure: trouble cleared (MG_CLEAR)",
+                                     (unsigned long long)(room >> 20));
+                    clear_since = 0;
+                }
+            } else clear_since = 0;
+        } else clear_since = 0;
+        /* the emergency: on below the low mark or while trouble is active; off again a quarter above it */
         const int em = room < low || __atomic_load_n(&mem_trouble, __ATOMIC_ACQUIRE) ? 1 : room > low / 4 * 5 ? 0 : was_emergency;
         __atomic_store_n(&mem_emergency, em, __ATOMIC_RELEASE);
         if (em && !was_emergency) {
@@ -2167,13 +2201,17 @@ static int swap_chunk(size_t best, uint32_t now_s, uint32_t age, uint8_t *stagin
     } else {
         for (uint32_t i = 0; i < nremoved; i++) swap_keep(removed[i]);   /* (the chunk stays: its kept units kept again) */
     }
-    pthread_mutex_unlock(&window_lock);
+    /* (2026-12-02, EXT_REF_RACE) Publish ext_refs[e] BEFORE releasing window_lock: swap_slot[u] and unit_state[u]=U_RESERVED
+       are already live and cold_watch[u]=0 wakes writers waiting in hos_ps5_cold_touch; releasing window_lock first allowed
+       swap_restore/hos_ps5_decommit -> swap_forget -> ext_put to decrement ext_refs[e] from 0 (uint16 underflow) before
+       ext_refs[e] = held overwrote it and permanently leaked the extent. Lock order window_lock -> ext_lock matches swap_forget. */
     if (e != UINT32_MAX) {
         pthread_mutex_lock(&ext_lock);
         ext_refs[e] = (uint16_t)held;
         if (!held) ext_free[ext_free_n++] = e;
         pthread_mutex_unlock(&ext_lock);
     }
+    pthread_mutex_unlock(&window_lock);
     swap_out_n += held;
     return 1;
 }
@@ -2258,11 +2296,16 @@ static int swap_write(uint32_t now_s, uint32_t age, uint8_t *staging, uint64_t *
 
 static void *cold_store(void *unused) {
     (void)unused;
-    const uint64_t want = env_mb("HOS_PS5_SWAP_WANT_MB", 2560), rate = env_mb("HOS_PS5_SWAP_RATE_MB", 128) / UNIT;
+    /* (2026-12-02, SWAP_TUNE) declogs/91.log sat at 2,140-2,426 MiB free direct memory (0 emergencies) yet cold_store aimed
+       for 2,560 MiB (watching below 3,584 MiB) with a 60 s age: 7,060 MiB watched (62,233 SIGSEGVs), 1,376 MiB swapped out,
+       363 MiB (26.4%) synchronously faulted back at 0.51-8.6 ms per 64 KiB unit -> 121.4 ms hitch at present 29371 (7.2 MB
+       of evicted textures taking 62.1 ms + 22.8 ms prog) and 90.7 ms at present 29379 (other 69.1 ms). Now with RX_VK_IMPORT_CHUNK_MB=2,
+       PR1/PR2 and ZP4/ZONE_FULL_LOAD keeping free memory healthy, aim for 1,536 MiB (2x TEX_RESERVE_MB, 4x MEM_LOW_MB),
+       watch only below want + 512 MiB (2,048 MiB), and default age to 180 s (60 s in emergency). Env overrides still win. */
+    const uint64_t want = env_mb("HOS_PS5_SWAP_WANT_MB", 1536), rate = env_mb("HOS_PS5_SWAP_RATE_MB", 128) / UNIT;
     const char *ae = getenv("HOS_PS5_SWAP_AGE");
-    /* (180 s, not 90: in klog_11 a fifth of what went out came back in) */
-    /* (120 s: klog_15 read back 11 of 680 MiB written out at 180) */
-    const uint32_t age = ae && atoi(ae) >= 10 ? (uint32_t)atoi(ae) : 120;
+    /* (180 s, not 90/60: in klog_15 only 11 of 680 MiB (1.6%) came back at 180 s vs 26.4% at 60 s in 91.log) */
+    const uint32_t age = ae && atoi(ae) >= 10 ? (uint32_t)atoi(ae) : 180;
     uint8_t *staging = malloc((size_t)EXT_UNITS * UNIT);
     if (!staging) return NULL;
     uint64_t watch_cursor = 0, write_cursor = 0, last_in = 0;
@@ -2274,7 +2317,7 @@ static void *cold_store(void *unused) {
         if (!window_reserved || !unit_pinned) continue;
         const uint32_t now_s = (uint32_t)((now_ms() - t0) / 1000) + 1;
         const uint64_t room = direct_room_now(NULL);
-        if (room < want + (1024ULL << 20)) {   /* (watching costs a fault per unit touched: only when it may be needed) */
+        if (room < want + (512ULL << 20)) {   /* (watching costs a fault per unit touched: only when nearing the swap aim) */
             pthread_mutex_lock(&window_lock);
             swap_watch(now_s, &watch_cursor, rate);
             pthread_mutex_unlock(&window_lock);
@@ -2346,6 +2389,30 @@ void hos_ps5_cold_store_start(void) {
     if (pthread_create(&t, NULL, cold_store, NULL) == 0) pthread_detach(t);
     hos_ps5_klog_now("[ps5] cold store: game memory untouched for %s s goes to /app0/cache/longshot_swap.bin while free memory is under "
                      "%llu MiB (at most %llu MiB; HOS_PS5_SWAP=0: off)",
-                     getenv("HOS_PS5_SWAP_AGE") ? getenv("HOS_PS5_SWAP_AGE") : "120",
-                     (unsigned long long)(env_mb("HOS_PS5_SWAP_WANT_MB", 2560) >> 20), (unsigned long long)(max >> 20));
+                     getenv("HOS_PS5_SWAP_AGE") ? getenv("HOS_PS5_SWAP_AGE") : "180",
+                     (unsigned long long)(env_mb("HOS_PS5_SWAP_WANT_MB", 1536) >> 20), (unsigned long long)(max >> 20));
+}
+
+/* (2026-11-30, WS1, after Galaxydog PS5's patch 0001-radv-ps5-espera-fina, the same PS5_Vulkan revision 7f492b4c) RADV's
+   console winsys waits for a submission by spinning 1.5 ms, then sleeping 1 ms between checks (radv_ps5_queue_wait_seq,
+   radv_ps5_sync.c): GPU work done just after the spin is seen up to a millisecond late, and OoT's main thread waits for
+   the frame before's present every frame (0x8042cde0), so the game's frame runs in step with that delay. The prebuilt
+   driver's sleeps come here (ps5/tools/link.py and link.sh: --wrap=radv_ps5_sleep_us; the definition, in the driver's
+   platform object, is __real_). RADV_PS5_WAIT_SLEEP_US=<20..1000>: the 1 ms sleeps become that many µs; unset: as before
+   (opt-in until a console run measures it; Galaxydog's default is 100). Other lengths pass through unchanged */
+void __real_radv_ps5_sleep_us(unsigned us);
+void __wrap_radv_ps5_sleep_us(unsigned us) {
+    static int fine = -1;
+    if (fine < 0) {
+        /* (HOS_RADV_WAIT_SLEEP_US: longshot_env.txt takes only RX_/HOS_/... names, declogs/16.log "RADV_PS5_WAIT_SLEEP_US left out") */
+        const char *e = getenv("HOS_RADV_WAIT_SLEEP_US");
+        if (!e) e = getenv("RADV_PS5_WAIT_SLEEP_US");
+        int v = e ? atoi(e) : 0;
+        fine = v <= 0 ? 0 : v < 20 ? 20 : v > 1000 ? 1000 : v;
+    }
+    {
+        static int said;
+        if (!said && fine) said = 1, hos_log("ps5: the driver's 1 ms sleeps while it waits for the GPU made %d us (WS1, HOS_RADV_WAIT_SLEEP_US)", fine);
+    }
+    __real_radv_ps5_sleep_us(us == 1000 && fine ? (unsigned)fine : us);
 }

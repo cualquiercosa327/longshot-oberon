@@ -16,16 +16,18 @@ inline bool unswizzle(std::span<uint8_t> dest, std::span<const uint8_t> src,
     const std::size_t padded_rows = (rows + rows_per_block - 1) / rows_per_block * rows_per_block;
     if (columns > src.size() / padded_rows / 512) return false;
 
-    // Finish eight destination rows before moving down. A taller strip repeatedly
-    // evicts its own destination cache lines when the pitch is a power of two.
+    // (2026-12-02, TILE_SEQ_WC) Iterate line outer, x inner so writes to write-combined staging memory (dest)
+    // are 100% contiguous and sequential across each row instead of striding by pitch (which flushed Zen 2's
+    // WC fill buffers on every 64-byte GOB and aliased L1 sets when pitch is a power of two).
     for (std::size_t y = 0; y < rows; ++y) {
         const std::size_t top = y & ~(rows_per_block - 1);
-        for (std::size_t x = 0; x < columns; ++x) {
-            const uint8_t* in = src.data() + (top * columns + x * rows_per_block + (y - top)) * 512;
-            uint8_t* out = dest.data() + y * 8 * pitch + x * 64;
-            for (std::size_t line = 0; line < 8; ++line) {
-                const uint8_t* row = in + (line & 3) * 16 + (line >> 2) * 128;
-                auto* d = out + line * pitch;
+        const std::size_t base_gob = top * columns + (y - top);
+        for (std::size_t line = 0; line < 8; ++line) {
+            uint8_t* dst_row = dest.data() + (y * 8 + line) * pitch;
+            const std::size_t line_off = (line & 3) * 16 + (line >> 2) * 128;
+            for (std::size_t x = 0; x < columns; ++x) {
+                const uint8_t* row = src.data() + (base_gob + x * rows_per_block) * 512 + line_off;
+                uint8_t* d = dst_row + x * 64;
                 std::memcpy(d, row, 16);
                 std::memcpy(d + 16, row + 64, 16);
                 std::memcpy(d + 32, row + 256, 16);

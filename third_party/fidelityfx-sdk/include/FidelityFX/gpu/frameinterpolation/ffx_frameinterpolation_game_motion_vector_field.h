@@ -49,16 +49,32 @@ void computeGameFieldMvs(FfxInt32x2 iPxPos)
     const FfxFloat32x2 fInterpolatedLocationUv = fUvInScreenSpace + fMotionVectorHalf;
 
     const FfxFloat32 fViewSpaceDepth = ConvertFromDeviceDepthToViewSpace(fDepthSample);
-    const FfxUInt32 uHighPriorityFactorPrimary = getPriorityFactorFromViewSpaceDepth(fViewSpaceDepth);
+    FfxUInt32 uHighPriorityFactorPrimary = getPriorityFactorFromViewSpaceDepth(fViewSpaceDepth);
 
     // pixel position in current frame + Game Motion Vector -> pixel position in previous frame
-    FfxFloat32x3 prevBackbufferCol = SamplePreviousBackbuffer(fUvInInterpolationRect+ fGameMotionVector * fUvLetterBoxScale).xyz; //returns color of current frame's pixel in previous frame buffer
+    const FfxBoolean bPrevInside = IsUvInside(fUvInInterpolationRect + fGameMotionVector * fUvLetterBoxScale);
+    FfxFloat32x3 prevBackbufferCol = SamplePreviousBackbuffer(fUvInInterpolationRect + fGameMotionVector * fUvLetterBoxScale).xyz; //returns color of current frame's pixel in previous frame buffer
     FfxFloat32x3 curBackbufferCol  = SampleCurrentBackbuffer(fUvInInterpolationRect).xyz; // returns color of current frame's pixel in current frame buffer
     FfxFloat32   prevLuma          = 0.001f + RawRGBToLuminance(prevBackbufferCol);
     FfxFloat32   currLuma          = 0.001f + RawRGBToLuminance(curBackbufferCol);
 
     FfxUInt32 uLowPriorityFactor = FfxUInt32(ffxRound(ffxPow(MinDividedByMax(prevLuma, currLuma), 1.0f / 1.0f) * PRIORITY_LOW_MAX))
-    * FfxUInt32(IsUvInside(fUvInInterpolationRect + fGameMotionVector * fUvLetterBoxScale));
+    * FfxUInt32(bPrevInside);
+
+    // (2026-12-03, FI_NEAR_GUARD) Near-camera see-through/depth-primed geometry (e.g. close-up faded Link in crawlspaces)
+    // writes tiny view-space depth (< 1.8 m) with huge MVs over the visible background behind it, so curBackbufferCol is
+    // the background while prevBackbufferCol at uv+MV mismatches wildly or goes off-screen. Demote its priority and skip
+    // spraying secondary vectors across the screen so it cannot overwrite valid background motion.
+    const FfxFloat32 fMvPx = length(fGameMotionVector * FfxFloat32x2(DisplaySize()));
+    const FfxFloat32x3 fColDiff = abs(prevBackbufferCol - curBackbufferCol);
+    const FfxFloat32 fColErr = ffxMax(fColDiff.r, ffxMax(fColDiff.g, fColDiff.b));
+    const FfxFloat32 fColFloor = 0.03f + 0.10f * ffxMax(currLuma, prevLuma);
+    const FfxBoolean bNearMismatch = (fViewSpaceDepth < 1.8f) && (fMvPx > 12.0f) && (!bPrevInside || fColErr > fColFloor);
+    if (bNearMismatch)
+    {
+        uHighPriorityFactorPrimary = 1u;
+        uLowPriorityFactor = 0u;
+    }
 
     // Update primary motion vectors
     {
@@ -79,7 +95,7 @@ void computeGameFieldMvs(FfxInt32x2 iPxPos)
 
     // Update secondary vectors
     // Main purpose of secondary vectors is to improve quality of inpainted vectors
-    const FfxBoolean bWriteSecondaryVectors = length(fMotionVectorHalf * RenderSize()) > FFX_FRAMEINTERPOLATION_EPSILON;
+    const FfxBoolean bWriteSecondaryVectors = !bNearMismatch && (length(fMotionVectorHalf * RenderSize()) > FFX_FRAMEINTERPOLATION_EPSILON);
     if (bWriteSecondaryVectors)
     {
         FfxBoolean bWriteSecondary = true;

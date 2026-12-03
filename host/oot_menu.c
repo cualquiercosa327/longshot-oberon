@@ -13,6 +13,7 @@
    and hands it to the focus manager (*(screen+32)+96, its vtable +48), when the manager takes the player's input.
    HOS_MENU_TRACE=1: the focus changes, the screens and what the mouse does logged. */
 #include "hos.h"
+#include <stdlib.h>   /* (MQ1: getenv, atoll) */
 
 /* (Longshot #2168, ported 2026-11-24: host/oot_sprint.c) Screen updates are the game's menu signal. Consume it at Link's
    update so the first update after the screens stop releases the sprint even when Link remains stationary. The panel
@@ -24,17 +25,143 @@ int hos_oot_menu_sprint_active(void) {
 /* (MN1, 2026-11-24) When the pause or panel screens last updated (hos_now_ns), for the renderer: while they are up the game
    draws no world behind them, and its textures must not age out of the budget (gpu/vk/vk_texture.cpp, play_age) */
 static volatile int64_t menu_seen_ns;
-int hos_oot_menu_open(void) {   /* 1: the pause or panel menu updated within the last 250 ms */
+/* (2026-12-01, MQ1: 48.log, leaving the L1/R1 quick menus "a 5-10 fps drop that feels like a big slowdown". The quick menus draw
+   the world behind them: under HOS_MENU_60 their frames pass through at what the game manages there (40-50, no frame generation),
+   and the flag stayed up a quarter second after the menu's last update, so the first 250 ms back in play ran the same way before
+   the cap fell to 30 and frame generation took the frames to 60 again. Their screens update every game frame (MT1: x150 in 5 s
+   at 30), so a short tail is enough: HOS_MENU_QUICK_MS (default 100; 250: as before). The pause menu's pages keep 250 ms) */
+static volatile int64_t quick_seen_ns;
+static int64_t quick_ns(void) {
+    static int64_t v = -1;
+    if (v < 0) {
+        const char *e = getenv("HOS_MENU_QUICK_MS");
+        const long long ms = e ? atoll(e) : 100;
+        v = (ms < 20 ? 20 : ms > 1000 ? 1000 : ms) * 1000000LL;
+    }
+    return v;
+}
+/* (2026-12-02, OCM1) Core gameplay HUD screens (+0x84c0b710, +0x84c08300, +0x84c0afe0) tick every frame during normal play
+   and stop when any menu/overlay takes over (pause/items/settings, L1/R1 quick switch, ocarina/song menu, dialogs). Once seen
+   in play, their absence guards occlusion queries so opening any menu never culls the world behind it. */
+static volatile int64_t hud_seen_ns;
+int hos_oot_hud_gone(void) {
+    const int64_t h = __atomic_load_n(&hud_seen_ns, __ATOMIC_RELAXED);
+    return h != 0 && hos_now_ns() - h > 150000000LL;
+}
+int hos_oot_menu_open(void) {   /* 1: the pause or panel menu updated within the last 250 ms, a quick menu within MQ1's tail */
+    const int64_t now = hos_now_ns();
     const int64_t t = __atomic_load_n(&menu_seen_ns, __ATOMIC_RELAXED);
-    return t && hos_now_ns() - t < 250000000LL;
+    if (t && now - t < 250000000LL) return 1;
+    const int64_t q = __atomic_load_n(&quick_seen_ns, __ATOMIC_RELAXED);
+    return q && now - q < quick_ns();
+}
+/* (2026-12-03, MC1: 106.log and the video of the world coming back "unloaded": the pause menu's System page, then Load, then back
+   out and close. The save files' list updates screens of none of the kinds below, so the flag fell 250 ms after the System page's
+   last update ("the game's menu is gone: back to the cap 30" as the list opened), and with no world drawn behind the list (under 250
+   draws a present) the renderer took its 65 presents for an area load's dark run: ZP4 let go of 1115 textures (800 MB) "unused since
+   30 presents before it", ZP2 ended the "load" as the System page came back, PR1 counted area 33 (238 pipelines let go), and the world
+   came back with ~830 ASTC textures made again under the upload budget: placeholders (black rocks, bare ground, no minimap) for ~6
+   game frames. The pause menu on its own, the map and the quest log are kinds below and never did this.
+   A screen of another kind that starts updating while the pause menu (or a page taken here) updated within 250 ms and the HUD is gone
+   is taken as one of the pause menu's pages, for as long as it updates with the HUD gone: the save files' lists (Load, Save) and their
+   dialogs. Never taken: the kinds that run through play and loads (+0x84c0ffb0 and +0x84c07b30 during a load, +0x84c07ec8 and
+   +0x84c042e8 in play and under the pause menu: 45.log MT1); the HUD's return lets every taken kind go. A save loaded from the list
+   still reads as a load once the list stops updating (a loading screen updates none of the taken kinds: 45.log). For the renderer's
+   memory paths only (hos_oot_menu_pages: the textures' and imports' ageing, the load and area detection); the 60 cap, frame
+   generation and the occlusion guard keep hos_oot_menu_open. HOS_MENU_CHAIN=0: as before */
+static volatile uint64_t chain_kinds[16];
+static volatile int64_t chain_seen_ns;
+static int menu_chain_on(void) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("HOS_MENU_CHAIN") && !atoi(getenv("HOS_MENU_CHAIN")));
+    return on;
+}
+static void menu_chain_clear(void) {   /* (the HUD's screens update again: back in play) */
+    for (int i = 0; i < 16; i++)
+        if (__atomic_load_n(&chain_kinds[i], __ATOMIC_RELAXED)) __atomic_store_n(&chain_kinds[i], 0, __ATOMIC_RELAXED);
+}
+static void menu_chain_tick(uint64_t vt) {
+    if (!menu_chain_on() || vt == g_module_base + 0x84c0ffb0ULL || vt == g_module_base + 0x84c07b30ULL ||
+        vt == g_module_base + 0x84c07ec8ULL || vt == g_module_base + 0x84c042e8ULL || !hos_oot_hud_gone())
+        return;
+    const int64_t now = hos_now_ns();
+    int i, empty = -1;
+    for (i = 0; i < 16; i++) {
+        const uint64_t k = __atomic_load_n(&chain_kinds[i], __ATOMIC_RELAXED);
+        if (k == vt) break;
+        if (!k && empty < 0) empty = i;
+    }
+    if (i == 16) {   /* (a kind not taken yet: only while the pause menu, or a page taken here, updated within 250 ms) */
+        const int64_t m = __atomic_load_n(&menu_seen_ns, __ATOMIC_RELAXED), p = __atomic_load_n(&chain_seen_ns, __ATOMIC_RELAXED);
+        if (empty < 0 || !((m && now - m < 250000000LL) || (p && now - p < 250000000LL))) return;
+        uint64_t zero = 0;
+        if (!__atomic_compare_exchange_n(&chain_kinds[empty], &zero, vt, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+        static volatile int told;
+        if (__atomic_fetch_add(&told, 1, __ATOMIC_RELAXED) < 32)
+            hos_log("menu: screens of kind module+%#llx, opened from the pause menu with the HUD gone, are one of its pages (MC1, "
+                    "HOS_MENU_CHAIN)", (unsigned long long)(vt - g_module_base));
+    }
+    __atomic_store_n(&chain_seen_ns, now, __ATOMIC_RELAXED);
+}
+int hos_oot_menu_pages(void) {   /* (MC1) hos_oot_menu_open, or a page opened from the pause menu updated within 250 ms */
+    if (hos_oot_menu_open()) return 1;
+    const int64_t t = __atomic_load_n(&chain_seen_ns, __ATOMIC_RELAXED);
+    return t && hos_now_ns() - t < 250000000LL && hos_oot_hud_gone();
+}
+#include <stdio.h>
+#include <stdlib.h>
+/* (2026-12-01, MT1) HOS_MENU_SCREENS=1: every kind of menu screen the game updates (its vtable, as an offset in the module), logged
+   when first seen and, every 5 s, the ones updated in that time: to find the screens the pause menu's list above misses (the
+   Options list, the L1 quick item menu). Works on every build (the trace below is the PC's) */
+static void menu_screens_note(uint64_t vt) {
+    static int on = -1;
+    if (on < 0) on = getenv("HOS_MENU_SCREENS") && atoi(getenv("HOS_MENU_SCREENS")) != 0;
+    if (!on) return;
+    static uint64_t seen[64];
+    static int n_seen, recent[64];
+    static int64_t last;
+    int i;
+    for (i = 0; i < n_seen && seen[i] != vt; i++) {}
+    if (i == n_seen && n_seen < 64) {
+        seen[n_seen] = vt, recent[n_seen] = 0, n_seen++;
+        hos_log("menu screens: new kind, vtable module+%#llx (MT1)", (unsigned long long)(vt - g_module_base));
+    }
+    if (i < 64) recent[i]++;
+    const int64_t now = hos_now_ns();
+    if (now - last > 5000000000LL) {
+        char line[512];
+        int k = snprintf(line, sizeof line, "menu screens in the last 5 s:");
+        for (int j = 0; j < n_seen && k < (int)sizeof line - 32; j++)
+            if (recent[j]) k += snprintf(line + k, sizeof line - k, " +%#llx x%d", (unsigned long long)(seen[j] - g_module_base), recent[j]), recent[j] = 0;
+        hos_log("%s (MT1)", line);
+        last = now;
+    }
 }
 static void sprint_menu_tick(uint64_t screen) {
     if (!screen || !hos_mem_region(screen, 8)) return;
     const uint64_t vt = G64(screen);
+    menu_screens_note(vt);   /* (MT1) */
+    const int hud = vt == g_module_base + 0x84c0b710ULL || vt == g_module_base + 0x84c08300ULL || vt == g_module_base + 0x84c0afe0ULL;
+    if (hud) {
+        __atomic_store_n(&hud_seen_ns, hos_now_ns(), __ATOMIC_RELAXED);
+        menu_chain_clear();   /* (MC1: back in play) */
+    }
     if (vt == g_module_base + 0x84c0baa8ULL || vt == g_module_base + 0x84c08aa0ULL ||
         vt == g_module_base + 0x84c07798ULL || vt == g_module_base + 0x84c04a18ULL) {
         __atomic_store_n(&sprint_menu_seen, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&menu_seen_ns, hos_now_ns(), __ATOMIC_RELAXED);
+    } else if (vt == g_module_base + 0x84c0e638ULL || vt == g_module_base + 0x84c03bb8ULL || vt == g_module_base + 0x84c0f108ULL ||
+               vt == g_module_base + 0x84c0d430ULL || vt == g_module_base + 0x84c0d098ULL) {
+        const int quick = vt == g_module_base + 0x84c0d430ULL || vt == g_module_base + 0x84c0d098ULL;   /* (MQ1) */
+        /* (2026-12-01, MU3, 45.log's MT1 screens) the pause menu's other pages (the Options list +0x84c0e638, +0x84c03bb8,
+           +0x84c0f108: the pause frame's screens stop updating there, the cap fell back to 30 and frame generation scrambled the
+           list) and the L1 quick item menu (+0x84c0d430, +0x84c0d098): menus for the renderer (HOS_MENU_60, frame generation),
+           not for the sprint's release. HOS_MENU_MORE=0: as before */
+        static int more = -1;
+        if (more < 0) more = !(getenv("HOS_MENU_MORE") && !atoi(getenv("HOS_MENU_MORE")));
+        if (more) __atomic_store_n(quick ? &quick_seen_ns : &menu_seen_ns, hos_now_ns(), __ATOMIC_RELAXED);
+    } else if (!hud) {
+        menu_chain_tick(vt);   /* (MC1) */
     }
 }
 #ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */

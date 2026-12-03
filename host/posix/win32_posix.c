@@ -1169,10 +1169,36 @@ static double io_ms(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
+/* (2026-11-28, IO1) the slow call's thread, and for a read or write the file it was opened as: whether a game thread waits
+   on it (a frame's hitch) or a streaming one (no matter). The names of the last 64 opens, by handle */
+struct HosThread;
+extern struct HosThread *hos_self(void) __attribute__((weak));
+extern const char *hos_thread_name(struct HosThread *) __attribute__((weak));
+static struct { void *h; char name[96]; } io_names[64];
+static _Atomic unsigned io_names_at;
+static void io_name_note(void *h, const char *name) {
+    if (!h || h == INVALID_HANDLE_VALUE || !name) return;
+    const unsigned i = io_names_at++ % 64;
+    io_names[i].h = h;
+    const size_t n = strlen(name);
+    snprintf(io_names[i].name, sizeof io_names[i].name, "%s", n >= sizeof io_names[i].name ? name + n - (sizeof io_names[i].name - 1) : name);
+}
+static const char *io_name_of(void *h) {
+    for (int i = 0; i < 64; i++)
+        if (io_names[i].h == h) return io_names[i].name;
+    return NULL;
+}
 static void io_note(const char *what, const char *name, long n, double t0) {
     const double d = io_ms() - t0;
     static _Atomic int told;
-    if (d >= 30 && told++ < 400) fprintf(stderr, "[ps5] slow file call: %s %s%s%ld bytes took %.0f ms\n", what, name ? name : "", name ? " " : "", n, d);
+    if (d < 30 || told++ >= 400) return;
+    const char *thread = NULL;
+    if (hos_self && hos_thread_name) {
+        struct HosThread *t = hos_self();
+        if (t) thread = hos_thread_name(t);
+    }
+    fprintf(stderr, "[ps5] slow file call: %s %s%s%ld bytes took %.0f ms (thread %s)\n", what, name ? name : "", name ? " " : "", n,
+            d, thread ? thread : "?");
 }
 static HANDLE CreateFileA_inner(LPCSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
 static BOOL ReadFile_inner(HANDLE, void *, DWORD, DWORD *, OVERLAPPED *);
@@ -1182,18 +1208,19 @@ HANDLE CreateFileA(LPCSTR name, DWORD access, DWORD share, void *attr, DWORD dis
     const double t0 = io_ms();
     const HANDLE h = CreateFileA_inner(name, access, share, attr, disposition, flags, tmpl);
     io_note("open", name, 0, t0);
+    io_name_note(h, name);   /* (IO1) */
     return h;
 }
 BOOL ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, OVERLAPPED *ov) {
     const double t0 = io_ms();
     const BOOL r = ReadFile_inner(h, buf, n, got, ov);
-    io_note("read", NULL, (long)n, t0);
+    io_note("read", io_name_of(h), (long)n, t0);   /* (IO1: the file's name, as opened) */
     return r;
 }
 BOOL WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *put, OVERLAPPED *ov) {
     const double t0 = io_ms();
     const BOOL r = WriteFile_inner(h, buf, n, put, ov);
-    io_note("write", NULL, (long)n, t0);
+    io_note("write", io_name_of(h), (long)n, t0);
     return r;
 }
 BOOL FlushFileBuffers(HANDLE h) {

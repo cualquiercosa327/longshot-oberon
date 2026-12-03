@@ -1,0 +1,66 @@
+#version 450
+// (2026-12-01, SF1) Frame generation's forward scatter of the scene's motion (vk_framegen.cpp sf_scatter, before fg_synth3.comp),
+// as AMD FSR 3.1's frame interpolation builds its fields (third_party/fidelityfx-sdk .../frameinterpolation: the game motion
+// vector field at the interpolated frame's place, and the previous frame's depth reconstructed from the current one's).
+//
+// Why: Link's legs, his shield's edge, a pillar's edge torn or ghosted in the made frames (47.log's video, frames 40-47; "faint
+// ghost auras"). fg_synth3.comp finds each made pixel's motion by stepping from the made pixel to where it is in the new frame
+// (v = motion(p + (1 - t) v), twice): at a moving silhouette that walk lands on whichever surface it meets first, often the one
+// behind, and the pixel took the image search's 8x8 vector or the nearer frame whole. Here every new-frame point is carried to
+// where it is at the made frame's time, the nearest one kept (reversed depth: larger is nearer), so each made pixel gets the
+// motion of the surface actually in front there. And each new-frame point is carried to where it was in the frame before, the
+// nearest kept: the frame before's depth as far as the new frame shows it, so a made pixel whose surface was hidden in the frame
+// before (behind a leg that has moved on) is known and takes the new frame's pixel alone, not a piece of the leg.
+// Offline on lab dumps (fg_synth3 replica vs truth, moving pixels off by over 24/255, sum of %): 8 dumps 22.2 -> 20.3 undilated
+// (silhouettes 60.8 -> 56.2), 7 held-out 70.0 -> 65.9; with the dilation below, 6 dumps 35.2 -> 29.8.
+//
+// Half the output's size each way. mode 0: clear; mode 1: the nearest depth (float bits + 1, 0 none) at each point's place at t
+// (zt) and in the frame before (za); mode 2: the motion of the point that won each cell of zt (vt)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D gmv;    // (RG16F at the render size: render pixels toward the frame before)
+layout(binding = 1) uniform sampler2D gdep;   // (R32F at the render size, reversed: larger is nearer)
+layout(binding = 2, r32ui) uniform uimage2D zt;
+layout(binding = 3, rg16f) uniform image2D vt;
+layout(binding = 4, r32ui) uniform uimage2D za;
+// (size: the output's; t: the made frame's time; ms: output pixels per render pixel of motion, as fg_synth3's sx, sy)
+layout(push_constant) uniform P { ivec2 size; int mode; float t; float msx; float msy; } pc;
+void main() {
+    const ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 hs = imageSize(zt);
+    if (any(greaterThanEqual(c, hs))) return;
+    if (pc.mode == 0) {
+        imageStore(zt, c, uvec4(0u));
+        imageStore(za, c, uvec4(0u));
+        imageStore(vt, c, vec4(0.0));
+        return;
+    }
+    const vec2 size = vec2(pc.size);
+    const vec2 q = vec2(c) * 2.0 + 1.0;   // (the cell's centre in output pixels)
+    // (the motion of the nearest of the 3x3 render texels around the point, as FSR 3.1 dilates its motion: at a silhouette the
+    // front surface's motion carries the edge's points. Offline: lab1/10 2.23 -> 2.09 %, lab9/1 13.57 -> 12.56 % over undilated)
+    const ivec2 rs = textureSize(gmv, 0);
+    const ivec2 r = clamp(ivec2(floor(q * vec2(rs) / size)), ivec2(0), rs - 1);
+    ivec2 best = r;
+    float bd = texelFetch(gdep, r, 0).r;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            const ivec2 k = clamp(r + ivec2(x, y), ivec2(0), rs - 1);
+            const float dk = texelFetch(gdep, k, 0).r;
+            if (dk > bd) { bd = dk; best = k; }
+        }
+    const vec2 v = -texelFetch(gmv, best, 0).xy * vec2(pc.msx, pc.msy);   // (from the frame before to the new one)
+    // (2026-12-01, FB1: the depth of the texel whose motion the point takes, as FSR 3.1 dilates both: a background point beside a
+    // silhouette that took the front surface's motion was a background depth carried at the front's motion, and won cells it had
+    // no right to. Offline on lab10 (Link, 4 dumps): Navi's misfit 109.8 -> 105.1 % summed, the rest as it was)
+    const float z = max(bd, 0.0);
+    const uint zb = floatBitsToUint(z) + 1u;
+    const ivec2 ct = ivec2(floor((q - (1.0 - pc.t) * v) * 0.5));   // (its place at t)
+    const bool in_t = all(greaterThanEqual(ct, ivec2(0))) && all(lessThan(ct, hs));
+    if (pc.mode == 1) {
+        if (in_t) imageAtomicMax(zt, ct, zb);
+        const ivec2 ca = ivec2(floor((q - v) * 0.5));   // (its place in the frame before)
+        if (all(greaterThanEqual(ca, ivec2(0))) && all(lessThan(ca, hs))) imageAtomicMax(za, ca, zb);
+        return;
+    }
+    if (in_t && imageLoad(zt, ct).r == zb) imageStore(vt, ct, vec4(v, 0.0, 0.0));
+}

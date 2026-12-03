@@ -5089,7 +5089,10 @@ void menu_init() {
     fps_level_now.store(fps_stats::level_of(opts.show_fps), std::memory_order_relaxed);
     output_field_show();   // (longshot: Custom output size, the size of the player's own, as the file has it)
     // (the environment over the saved rows, for this run only: env_override, save)
-    if (const char* e = getenv("RX_VK_FRAMEGEN_MULT")) env_override(&opts.framegen, std::min(std::max(atoi(e), 2), 8));
+    // (2026-11-30, AU1: 1 = Auto, a frame at each of the display's refreshes at its own time, so a game that dips under 30 (the
+    // walk-in after a load, a song's close-up: 22-29 fps in declogs/4.log) is still shown at an even 60 instead of 2x its rate,
+    // which lands unevenly on a 60 Hz screen. It was 2 at least: Auto could only be had from the menu)
+    if (const char* e = getenv("RX_VK_FRAMEGEN_MULT")) env_override(&opts.framegen, std::min(std::max(atoi(e), 1), 8));
     if (const char* e = getenv("RX_VK_PACE")) env_override(&opts.pace, !env_value_off(e));
     if (const char* e = getenv("RX_VK_UPSCALE"))
         for (Row& r : rows)
@@ -6295,6 +6298,10 @@ void menu_tick() {
     }
 }
 
+/// (2026-11-30, PQ1) Whether menu_record would draw over the picture now: the start-up screen, the FPS counter or the menu
+bool menu_overlay_showing() {
+    return startup_on.load(std::memory_order_acquire) || opts.show_fps || open_now.load(std::memory_order_relaxed);
+}
 void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h) {
     const bool start = startup_on.load(std::memory_order_acquire);
     const bool fps = opts.show_fps && !start;   // (no game frames yet: not "0 FPS" over the start-up screen)

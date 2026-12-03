@@ -1,10 +1,7 @@
-# Longshot Oberon: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on the
-# console as longshot_env.txt (replace the old one). Every line here either matters or is meant to be changed; the rest
-# are the built-in defaults.
-
-# ---- logging ----
-# 0: quiet log, worth 1-2%. Set to 1 (or remove the line) when you want a log to send with a problem.
-HOS_KLOG=0
+# Longshot Oberon 3.0.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
+# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 3.0.0: the ones
+# you can change to taste are marked "yours", the rest are tested values (some of them differ from the code's own default,
+# so keep them in the file even if they look like defaults).
 
 # ==== PROFILE (RISKY): docked TRUE 1440p, 30 fps, no frame generation ====
 # the game's docked profile with the 3D drawn at a native 2560x1440 (FSR 3.1 as anti-aliasing only), sent to the TV at 1440p.
@@ -19,20 +16,93 @@ HOS_RES_SCALE=1
 # ---- frame rate ----
 # locked, evenly paced 30 (each frame shown for two refreshes). 0: unlocked
 HOS_PERF_30=1
+# yours: the pause menu, the map and the L1/R1 quick menus at the game's own 60 (no world behind them, so they are cheap).
+# With frame generation this keeps the menus native 60. 0: the menus at 30 like the rest
+HOS_MENU_60=0
+# how long a closed L1/R1 quick menu still counts as open, in ms (30: back to the game's 30 + frame generation at once)
+HOS_MENU_QUICK_MS=30
+
+# ---- frame generation (yours: RX_VK_FRAMEGEN=1 on, 0 off) ----
+# the game at a locked 30, 60 shown: AMD FSR 3.1's frame interpolation on the 3D without its HUD, the HUD laid over
+# whole (speech bubbles and pickups slide with their own motion). Needs HOS_PERF_30=1.
+RX_VK_FRAMEGEN=0
+RX_VK_FSR_FG=1
+RX_VK_FG_HUD=1
+RX_VK_FG_SNAP=1
+# low latency pacing: 1 shows each frame a few ms sooner, 0 is the steadier one we ship with
+RX_VK_FG_LOWLAT=0
+RX_VK_MIHAWKGEN=0
+
+# ---- motion blur (yours: 0-100, 0 off) ----
+# a camera-shutter blur on the 3D (never the HUD), along each pixel's own motion, so a pan at 30 doesn't step.
+# It only works on the raw 30: while frame generation makes frames it turns itself off, so it's safe to leave here.
+# 15 is a light touch, 50 a film camera's. It can't hide hitches (a late frame is still a late frame)
+RX_VK_MBLUR=15
 
 # ---- picture ----
-# sharpening of the 3D before the HUD, 0-100
+# yours: sharpening of the 3D before the HUD, 0-100
 RX_VK_UP_SHARPEN=15
+# the texture detail follows the upscaler's real resolution, a touch sharper than the game's own
+RX_VK_FSR_LOD=1
+RX_VK_DLSS_LOD_OFFSET=-1.5
+# the game's handheld settings used docked too, for GPU and memory room: its LOD start distance (LodStartDistCoef),
+# its handheld foliage and undergrowth (HandheldAggressive) and its volume fog resolution (VolumeFogResScale).
+# yours: 0 for the docked ones (more GPU work and memory)
+HOS_HANDHELD_LOD=1
+HOS_HANDHELD_FOLIAGE=1
+HOS_HANDHELD_FOG=1
 
 # ---- performance: tested values, don't change ----
+RX_VK_PACE=1
 RX_VK_READBACK_LATE=newest,3980
+RX_VK_PASS_BARRIER=game
+# occlusion queries on (the code's default is off), with their guards
+RX_VK_OCC_QUERIES=1
+RX_VK_OCC_FALLBACK=0
+RX_VK_OCC_MENU_GUARD=1
+RX_VK_OCC_COPY=1
+RX_VK_FB_OPT=1
+RX_VK_DS_LAYOUTS=1
+RX_VK_TARGET_POOL_HOLD=1
+RX_VK_BATCH_IDLE_MIN=1
+RX_VK_RECORDER_SPIN_US=50
+RX_VK_RECORDER_PIN=ff
+HOS_RADV_WAIT_SLEEP_US=100
+# the next area isn't preloaded during play: it loads behind its fade instead (fewer hitches in the open)
+HOS_OCB_PRELOAD=0
+
+# ---- textures and hitches: tested values, don't change ----
+# textures of an area load behind its black screen, and come back after a memory squeeze a few at a time
+RX_VK_ZONE_LOAD=1
+RX_VK_RESTORE_ROOM_MB=832
+RX_VK_RESTORE_N=4
+# a sudden turn: past 12 MB of new textures in a frame the rest come in small (128) and full size a moment later
+RX_VK_TEX_FIRST_SMALL_MB=12
+RX_VK_TEX_FIRST_SMALL_CAP=128
+RX_VK_TEX_FIRST_SMALL_CALM=6
+RX_VK_TEX_FIRST_SMALL_PATIENCE=30
+RX_VK_TEX_FIRST_SMALL_BACK_MB=8
+RX_VK_TEX_SKIP_MB=64
+RX_VK_UPLOAD_BUDGET_MS=16
+RX_VK_REMADE_BUDGET_MS=8
+# the reflections' cube is redrawn on every 6th turn (fewer draws; reflections update a bit slower)
+RX_VK_CUBEMAP_EVERY=6
+# up to 6 ms a frame to finish a shader pipeline that isn't ready (0: never wait, and things can pop out for a frame)
+RX_VK_PIPE_WAIT_MS=6
 
 # ---- built in (no need to set; add a line here only to change one) ----
-# The tested memory and performance values are part of the title since 1.2.x: the texture budget (RX_VK_VRAM_MB=1280, max
-# 1024, skip 32), the game's reserve (HOS_PS5_TEX_RESERVE_MB=768) and emergency line (HOS_PS5_MEM_LOW_MB=384), the cold store
-# (HOS_PS5_SWAP_AGE=60), the import size (RX_VK_IMPORT_CHUNK_MB=2), the turn-hitch textures (RX_VK_TEX_FIRST_SMALL_MB=24,
-# _CAP=256), the pipelines of areas left behind let go (RX_VK_PIPE_AREAS=3), the recorder thread and the rest. A line in
-# this file wins over them; NAME=0 turns one off.
+# the texture budget (RX_VK_VRAM_MB=1280, max 1024), the game's reserve (HOS_PS5_TEX_RESERVE_MB=768) and emergency
+# line (HOS_PS5_MEM_LOW_MB=384), the cold store (HOS_PS5_SWAP_AGE=180), the import size (RX_VK_IMPORT_CHUNK_MB=2), the
+# pipelines of areas left behind let go (RX_VK_PIPE_AREAS=3), the recorder thread and the rest. A line in this file
+# wins over them; NAME=0 turns one off.
+
+# ---- logging ----
+# 0: quiet log, worth 1-2%. Set to 1 (or remove the line) when you want a log to send with a problem.
+HOS_KLOG=0
+# the occlusion queries' own lines in that log (quiet while HOS_KLOG=0)
+RX_VK_OCC_LOG=1
+# when sending a log about hitches, also remove the # here: every frame over 45 ms gets a line of its own
+#RX_VK_SLOW_LOG=45
 
 # ---- shader cache: don't remove (removing them makes the console prepare its shaders again, hours) ----
 RX_VK_MESH_NOCULL=2c56dc1006942f74

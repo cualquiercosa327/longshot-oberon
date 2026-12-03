@@ -62,8 +62,16 @@
 #endif
 #include "vk_draw.h"   // (extern_guarded_shader_module, extern_guarded_compute)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
+extern "C" int hos_oot_menu_open(void);   // (2026-12-02, IMPORT_EVICT_FIX: host/oot_menu.c, pause/panel menu)
+extern "C" int hos_oot_menu_pages(void);  // (2026-12-03, MC1: that, or a page opened from it: the save files' lists)
 #ifdef __PROSPERO__
 extern "C" int hos_ps5_commit_now(void* addr, size_t size);   // (host/ps5/win32_ps5.c)
+extern "C" uint64_t hos_ps5_direct_room(void);                // (host/ps5/win32_ps5.c: the title's free direct memory)
+extern "C" int hos_ps5_mem_emergency(void);                   // (host/ps5/win32_ps5.c: the memory guard's emergency)
+namespace mkwvk {
+uint64_t ps5_tex_reserve();   // (vk_texture.cpp: what is kept free for the game)
+uint64_t ps5_evict_band();    // (vk_texture.cpp: the band over it, BE1)
+}
 #endif
 
 namespace mkwvk {
@@ -87,10 +95,12 @@ struct Pool {
     enum : uint8_t { MIRROR_NONE, MIRROR_WANTED, MIRROR_ON, MIRROR_REFUSED } mstate = MIRROR_NONE;
     VkBuffer mirror = VK_NULL_HANDLE;
     VmaAllocation mirror_alloc = nullptr;
+    VkDeviceAddress mirror_address = 0;   // (2026-12-02, BDA1: cached device address of mirror)
     uint32_t synced_gen = 0;     // every page stamped up to this generation is in the mirror
     uint64_t synced_epoch = 0;   // the submission that last brought it up to date
     uint64_t sync_seg = 0;       // (and the parallel replay's segment whose uploads did)
     uint64_t last_value = 0;     // (the newest submission that bound it: its mirror is in use until that one is done)
+    uint64_t last_play = 0;      // (2026-12-02, IMPORT_EVICT_FIX: non-menu submission counter when last bound)
     uint64_t direct_write_epoch = 0;   // (the part that last wrote it in guest memory, before it had a mirror)
     uint64_t retired_value = 0;  // (retired: the submission that may still use it)
     bool was_mirrored = false;   // (its mirror was given back: its pages stay in the captures, for the next one)
@@ -134,7 +144,7 @@ struct Pool {
     std::vector<std::pair<uint64_t, uint64_t>> refill;   // (offset, size: written in guest memory where blocks had memory)
     bool shadow_wanted = false;   // (its write-back was worth one: one given back under VRAM pressure is made again)
 };
-uint64_t mem_rec_value = 0, mem_completed = 0;   // (the recording being made, and the GPU's progress)
+uint64_t mem_rec_value = 0, mem_completed = 0, mem_play_value = 0;   // (the recording being made, GPU progress, and non-menu submits)
 
 struct GuestPool {
     uint64_t lo = 0, hi = 0;   // (aligned outwards the same way, so an import covers what the lookup found)
@@ -154,7 +164,7 @@ import_reach::Reach live_reach;
 /// An import into the table, counted in live_reach (pools_mu held)
 std::map<uint64_t, Pool>::iterator imported_add(const Pool& p) {
     const auto [it, added] = imported.emplace(p.lo, p);
-    if (added) live_reach.add(p.hi - p.lo);
+    if (added) it->second.last_play = mem_play_value, live_reach.add(p.hi - p.lo);
     return it;
 }
 /// An import out of the table, its node (and the Pool in it) kept where it is, no longer counted (pools_mu held)
@@ -1123,6 +1133,36 @@ std::map<uint32_t, CapBuf> cap_bufs;
 uint64_t cap_bytes = 0;
 constexpr size_t kKeep = 24;
 constexpr uint64_t kCapBytesMax = 768ull << 20;   // (and no more than this in them: loads capture hundreds of MB)
+// (2026-11-29, CG1: the capture on the base PS5, for the render thread, RX_VK_ASYNC. The kept captures' 768 MB and the spares sat
+// on top of a title that runs at 400-900 MB free (lsfg12, declogs/1.log). Here the kept captures' bytes follow free memory:
+// 768 MB with reserve + band + 512 free, 256 over reserve + band, 128 over the reserve, 32 under it, none in the memory guard's
+// emergency; the spares at most a quarter of that. A capture past it is retired once the GPU is done with it, as past 768 before.
+// Only with RX_VK_CAPTURE=1: off, nothing here runs)
+uint64_t cap_kept_max() {
+#ifdef __PROSPERO__
+    if (hos_ps5_mem_emergency()) return 0;
+    const uint64_t room = hos_ps5_direct_room(), r = ps5_tex_reserve(), band = ps5_evict_band();
+    // (CG1b, declogs/2.log: free memory sat at 1,470-1,690 and the level went 768 / 256 / 768 every few seconds: a level is left
+    // downward at its line, upward only 128 MB over it)
+    static uint64_t level = kCapBytesMax;
+    const uint64_t up = 128ull << 20;
+    const auto line_of = [&](uint64_t lv) { return lv == kCapBytesMax ? r + band + (512ull << 20) : lv == (256ull << 20) ? r + band : r; };
+    const uint64_t want = room >= r + band + (512ull << 20) ? kCapBytesMax : room >= r + band ? 256ull << 20
+                        : room >= r ? 128ull << 20 : 32ull << 20;
+    if (want < level || (want > level && room >= line_of(want) + up)) level = want;
+    const uint64_t v = level;
+    static uint64_t told = ~0ull;
+    static int told_n = 0;
+    if (v != told && told_n < 200) {
+        told = v, told_n++;
+        logf("vk: free memory %llu MB: kept captures at most %llu MB, spares %llu MB (CG1)", (unsigned long long)(room >> 20),
+             (unsigned long long)(v >> 20), (unsigned long long)(v / 4 >> 20));
+    }
+    return v;
+#else
+    return kCapBytesMax;
+#endif
+}
 // (retired buffers, for the next captures: making and freeing a 5 MB buffer every submit cost the replay too)
 struct FreeBuf { VkBuffer buffer; VmaAllocation alloc; void* map; uint64_t size; };
 std::vector<FreeBuf> cap_free;
@@ -1157,7 +1197,12 @@ void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size
         std::lock_guard lk(cap_free_mu);
         if (from_worker && cap_shutting_down.load()) return;
         const bool pressure = linux_pressure_shortfall() != 0;
-        const uint64_t limit = std::min<uint64_t>(cap_spare_max(), (pressure ? 32ull : 768ull) << 20);
+        const uint64_t limit = std::min<uint64_t>(std::min<uint64_t>(cap_spare_max(), (pressure ? 32ull : 768ull) << 20),
+#ifdef __PROSPERO__
+                                                  cap_kept_max() / 4);   // (CG1)
+#else
+                                                  ~0ull);
+#endif
         const uint64_t pending = cap_reserved_bytes - (from_worker ? size : 0);
         const int workers = cap_prewarm_busy - (from_worker ? 1 : 0);
         if (!(from_worker && pressure) && cap_free.size() + workers < 12 && size <= (256ull << 20) &&
@@ -1410,7 +1455,13 @@ int64_t st_tk_late_n;   // (the takes that waited for the GPU for their late pag
 bool tex_capture_on() {
     static const bool on = [] {
         const char* e = getenv("RX_VK_TEX_CAPTURE");
+#ifdef __PROSPERO__
+        // (CG1: off by default on the PS5: its shadow holds up to 256 MB of page copies, for MKW's terrain tiles rewritten after their
+        // submit; RX_VK_TEX_CAPTURE=1: on)
+        const bool v = (e ? atoi(e) != 0 : false) && capture_on();
+#else
         const bool v = (e ? atoi(e) != 0 : true) && capture_on();
+#endif
         logf("vk: texture storage in the submit-time capture %s", v ? "on" : "off");
         return v;
     }();
@@ -2531,6 +2582,7 @@ bool memory_rb_writers(uint64_t guest, uint64_t size, RbWriter& first, RbWriter&
 void memory_recording_value(uint64_t value, uint64_t completed) {
     mem_rec_value = value;
     if (completed > mem_completed) mem_completed = completed;
+    if (!hos_oot_menu_pages()) mem_play_value++;   // (IMPORT_EVICT_FIX: pause/panel menus do not age live buffer imports; MC1: nor their pages)
 }
 /// (longshot, RX_VK_FRAME_TRACE) The time the replay has waited for the GPU in take_capture, for the pages a submission still
 /// on the GPU writes back: part of the trace's memsync_ms, and the part that is a wait. Frames of 36-201 ms of memory sync in a
@@ -3290,9 +3342,13 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
     cur_cap_value = value;
     cur_cap_gen = 0;
     // (captures past the last kKeep, or past the byte budget, retired once the work that read them is done)
+    const uint64_t kept_max = cap_kept_max();   // (CG1: by free memory on the PS5)
+#ifdef __PROSPERO__
+    if (kept_max < kCapBytesMax) cap_free_trim(kept_max / 4);   // (the spares down to their share at once)
+#endif
     while (!cap_bufs.empty()) {
         auto oldest = cap_bufs.begin();
-        const bool over = cap_bufs.size() > kKeep || cap_bytes > kCapBytesMax;
+        const bool over = cap_bufs.size() > kKeep || cap_bytes > kept_max;
         if (!over || std::max(oldest->second.value, oldest->second.last_use) > completed) break;
         cap_buf_retire(oldest);
     }
@@ -4736,7 +4792,39 @@ BufferRef gpu_buffer(uint64_t gpu, uint64_t size) {
     Pool* p = pool_of(guest, size);
     if (!p) return {};
     if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;   // (in use: not given back under it, imports_give_back)
+    if (p->last_play < mem_play_value) p->last_play = mem_play_value;
     note_in_place_read();   // (the pool itself, read by the GPU where the caller's work runs)
+    return {p->buffer, guest - p->lo, size, p->address + (guest - p->lo)};
+}
+// (2026-12-02, ASTC_NO_IMPORT) Look up an already-imported pool covering [gpu, gpu+size) without triggering
+// import_pool() / [ps5] guest commit. Used by upload_astc_gpu() so a one-time 80-400 KB ASTC decode falls back
+// to a 0.02 ms staging memcpy instead of a 3-30.5 ms synchronous pool import that pins 2 MB of PS5 direct RAM.
+BufferRef gpu_buffer_if_imported(uint64_t gpu, uint64_t size) {
+    if (!size) return {};
+    uint64_t avail = 0;
+    if (!host->gpu_ptr(gpu, &avail) || avail < size) return {};
+    const uint64_t guest = host->gpu_guest(gpu);
+    if (size > UINT64_MAX - guest) return {};
+    std::lock_guard lk(pools_mu);
+    bg_drain();
+    Pool* p = nullptr;
+    if (last_pool && guest >= last_pool->lo && guest + size <= last_pool->hi) p = last_pool;
+    else {
+        Pool* slot = pool_cache[(guest >> 16) & 4095];
+        if (slot && guest >= slot->lo && guest + size <= slot->hi) p = last_pool = slot;
+        else {
+            const uint64_t hi = guest + size;
+            for (auto c = imported.upper_bound(guest); c != imported.begin();) {
+                --c;
+                if (c->second.hi >= hi) { p = last_pool = &c->second; break; }
+                if (import_reach::beyond(live_reach, c->second.lo, hi)) break;
+            }
+        }
+    }
+    if (!p) return {};
+    if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;
+    if (p->last_play < mem_play_value) p->last_play = mem_play_value;
+    note_in_place_read();
     return {p->buffer, guest - p->lo, size, p->address + (guest - p->lo)};
 }
 
@@ -5003,14 +5091,15 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         Pool* p = tl.p;
         const uint64_t off = guest - p->lo;
         if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;
+        if (p->last_play < mem_play_value) p->last_play = mem_play_value;
         if (!mirror_on() || !mirror_upload || p->mstate == Pool::MIRROR_REFUSED || p->mstate == Pool::MIRROR_WANTED) {
             note_in_place_read(!mirror_upload);
-            return remember({p->buffer, off, size, 0});
+            return remember({p->buffer, off, size, p->address ? p->address + off : 0});
         }
         if (p->mstate == Pool::MIRROR_ON && p->synced_epoch == mirror_epoch && p->sync_seg <= texture_segment() &&
             sparse_has(*p, off, size)) {   // (a sparse mirror's block with no memory: under the lock, below)
             sparse_touch(*p, off, size);
-            return remember({p->mirror, off, size, 0});
+            return remember({p->mirror, off, size, p->mirror_address ? p->mirror_address + off : 0});
         }
     }
     ParLock plk;   // (before pools_mu, always: a mirror sync records into the shared upload command buffer)
@@ -5032,6 +5121,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
     if (!p) return {};
     tl = {p, pools_gen.load(std::memory_order_relaxed)};
     if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;
+    if (p->last_play < mem_play_value) p->last_play = mem_play_value;
     const uint64_t off = guest - p->lo;
     if (!mirror_on() || !mirror_upload || p->mstate == Pool::MIRROR_REFUSED) {
         if (written) note_direct_write(*p, off, size);
@@ -5040,7 +5130,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         // write-back diff's shadow no longer knows those pages, and reads them again at its next write-back, after this write
         if (written) shadow_forget(*p, off, std::min(size, p->hi - p->lo - off));
         note_in_place_read(!mirror_upload);
-        return remember({p->buffer, off, size, 0});
+        return remember({p->buffer, off, size, p->address ? p->address + off : 0});
     }
     // (a pool's mirror is made at its first binding, in this part's uploads: bound in guest memory until the next
     // submission, the GPU read it there while the game's threads wrote it for their next frames, and a pass that drew
@@ -5068,7 +5158,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         direct_bytes_by_pool[p->lo] += size;
         if (written) note_direct_write(*p, off, size);
         note_in_place_read();
-        return remember({p->buffer, off, size, 0});
+        return remember({p->buffer, off, size, p->address ? p->address + off : 0});
     }
     if (p->sparse && !sparse_has(*p, off, size) && sparse_gaps_outside_pools(*p, off, size)) {
         // (longshot, RX_VK_MIRROR_SPARSE) its blocks with no memory are all outside every game pool: a binding with a guessed
@@ -5092,7 +5182,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         if (written) note_direct_write(*p, off, size), shadow_forget(*p, off, std::min(size, p->hi - p->lo - off));
         note_in_place_read();
         st_sparse_in_place++;
-        return remember({p->buffer, off, size, 0});
+        return remember({p->buffer, off, size, p->address ? p->address + off : 0});
     }
     sparse_touch(*p, off, size);   // (its mirror's blocks are in use: all with memory, or those without past every game pool)
     if (p->synced_epoch != mirror_epoch || p->sync_seg > texture_segment()) mirror_sync(*p);
@@ -5112,7 +5202,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         }
         rb_hazard_locked(p->lo + off, p->lo + std::min(off + size, p->hi - p->lo));   // (memory_rb_refresh)
     }
-    return remember({p->mirror, off, size, 0});
+    return remember({p->mirror, off, size, p->mirror_address ? p->mirror_address + off : 0});
 }
 
 // ---- mirrors given back ----
@@ -5284,7 +5374,7 @@ void mirror_free(Pool& p) {
         dead_mirrors.push_back({p.mirror, p.mirror_alloc, std::max(mem_rec_value, p.last_value)});
     }
     shadow_free(p);
-    p.mirror = VK_NULL_HANDLE, p.mirror_alloc = nullptr;
+    p.mirror = VK_NULL_HANDLE, p.mirror_alloc = nullptr, p.mirror_address = 0;
     mirror_bytes -= std::min(mirror_bytes, size);
     st_mirror_bytes_freed += size;
     st_mirrors_freed++;
@@ -5402,31 +5492,61 @@ void imports_give_back() {   // (pools_mu held)
     }
     static uint64_t calls = 0;
     if (high <= 0 || ++calls % 16) return;   // (the driver asked every 16 submissions)
-    uint64_t used = 0, budget = 0;
-    if (!system_heap_usage(&used, &budget)) return;
-    const uint64_t cap = retired_give_back::live_budget(budget, (env_high && *env_high) || (env_low && *env_low), cap_mb);
-    static const bool logged_cfg = [&] {
-        if (!cap)
-            logf("vk: imports given back past %d%% of a %llu MB system heap budget: off (RX_VK_IMPORT_CAP_MB=0)", high,
-                 (unsigned long long)(budget >> 20));
-        else if (cap < budget)
-            logf("vk: imports given back past %d%% of a %llu MB cap (%llu MB system heap budget): on", high,
-                 (unsigned long long)(cap >> 20), (unsigned long long)(budget >> 20));
-        else
-            logf("vk: imports given back past %d%% of a %llu MB system heap budget: on", high, (unsigned long long)(budget >> 20));
-        return true;
-    }();
-    (void)logged_cfg;
-    // (with both valves on, the other ran just before, on this same submission (the two count alike): what it queued is
-    // still in the driver's figure until the GPU is past it, and live pools would go for the same bytes. Only where
-    // retired imports wait; elsewhere they go back at every submission and this valve reads what it always read)
-    if (retired_mode() == retired_give_back::Mode::GRACE) used = retired_give_back::settled(used, dead_import_bytes);
-    if (grace) used = retired_give_back::settled(used, evicted_waiting);   // (held for their wait: given back already)
-    const uint64_t want = retired_give_back::want(used, cap, high, low);
-    // (and under Linux memory pressure, once per /proc/meminfo sample (vk_texture.cpp texture_frame): the shortfall less what is
-    // on its way back already, and over one episode of pressure no more in all than its deepest shortfall: linux_pressure.h
-    // episode_want. Said in lines of its own, not as the system heap's)
-    uint64_t linux_want = 0, over_seq = 0;
+    // (2026-12-02, IMPORT_EVICT_FIX) Never evict live world buffer imports while the game's pause/panel menu is open:
+    // 80.log showed 101-133 ms menu-exit hitches from re-importing 0x48b361000 (213 MB) & 0x57ba00000 (80 MB) right after
+    // sitting in the start menu!
+    if (hos_oot_menu_pages()) return;   // (MC1: the save files' lists opened from the pause menu too)
+    uint64_t used = 0, budget = 0, want = 0, linux_want = 0;
+    bool for_linux = false;
+    uint64_t idle_need = kImportIdle;
+    bool ps5_direct_mode = false;
+    uint64_t ps5_room = 0, ps5_line = 0;
+#ifdef __PROSPERO__
+    // (2026-12-02, IMPORT_EVICT_FIX) On PS5, system_heap_usage() always reported "64 of 64 MB" (100% full!) once VMA
+    // textures filled ps5_render_budget(), even with 1,200-2,400 MB free direct RAM — causing an infinite eviction loop
+    // (1,777 active buffer pools / 10.7 GB evicted & re-imported in 80.log on turns and menu exits!). Gate PS5 live-import
+    // eviction on real hos_ps5_direct_room() < pressure_line (default ps5_tex_reserve() = 768 MB) and 6000 non-menu submits.
+    // RX_VK_IMPORT_PS5_FIX=0: old system_heap_usage() behavior; RX_VK_IMPORT_PRESSURE_MB=<MB>: override threshold (0: off).
+    static const bool ps5_fix = !getenv("RX_VK_IMPORT_PS5_FIX") || env_on("RX_VK_IMPORT_PS5_FIX");
+    if (ps5_fix) {
+        ps5_direct_mode = true;
+        static const uint64_t p_line = getenv("RX_VK_IMPORT_PRESSURE_MB")
+                                           ? (uint64_t)std::max(0, atoi(getenv("RX_VK_IMPORT_PRESSURE_MB"))) << 20
+                                           : ps5_tex_reserve();
+        ps5_line = p_line;
+        static const bool logged_ps5 = [&] {
+            logf("vk: PS5 live-import eviction gated on free direct RAM < %llu MB (idle > 6000 play submits, paused in menus; "
+                 "RX_VK_IMPORT_PS5_FIX=0: old)", (unsigned long long)(p_line >> 20));
+            return true;
+        }();
+        (void)logged_ps5;
+        if (!p_line) return;
+        ps5_room = hos_ps5_direct_room();
+        if (ps5_room >= p_line) return;
+        want = std::min<uint64_t>(p_line - ps5_room, 64ull << 20);
+        idle_need = 6000;
+    }
+#endif
+    if (!ps5_direct_mode) {
+        if (!system_heap_usage(&used, &budget)) return;
+        const uint64_t cap = retired_give_back::live_budget(budget, (env_high && *env_high) || (env_low && *env_low), cap_mb);
+        static const bool logged_cfg = [&] {
+            if (!cap)
+                logf("vk: imports given back past %d%% of a %llu MB system heap budget: off (RX_VK_IMPORT_CAP_MB=0)", high,
+                     (unsigned long long)(budget >> 20));
+            else if (cap < budget)
+                logf("vk: imports given back past %d%% of a %llu MB cap (%llu MB system heap budget): on", high,
+                     (unsigned long long)(cap >> 20), (unsigned long long)(budget >> 20));
+            else
+                logf("vk: imports given back past %d%% of a %llu MB system heap budget: on", high, (unsigned long long)(budget >> 20));
+            return true;
+        }();
+        (void)logged_cfg;
+        if (retired_mode() == retired_give_back::Mode::GRACE) used = retired_give_back::settled(used, dead_import_bytes);
+        if (grace) used = retired_give_back::settled(used, evicted_waiting);
+        want = retired_give_back::want(used, cap, high, low);
+    }
+    uint64_t over_seq = 0;
     static uint64_t last_over_seq = 0, episode_deepest = 0, episode_given = 0;
     if (const uint64_t over = linux_pressure_shortfall(&over_seq)) {
         if (over_seq != last_over_seq) {
@@ -5437,19 +5557,19 @@ void imports_give_back() {   // (pools_mu held)
                                                       episode_deepest, episode_given);
         }
     } else {
-        episode_deepest = episode_given = 0;   // (out of pressure: the next episode starts afresh)
+        episode_deepest = episode_given = 0;
     }
-    const bool for_linux = linux_want > want;
+    for_linux = linux_want > want;
     const uint64_t want_bytes = std::max(want, linux_want);
     if (!want_bytes) return;
     std::vector<std::map<uint64_t, Pool>::iterator> idle;
     for (auto it = imported.begin(); it != imported.end(); ++it) {
         const Pool& p = it->second;
         if ((p.mstate == Pool::MIRROR_NONE || p.mstate == Pool::MIRROR_REFUSED) && p.last_value <= mem_completed &&
-            mem_rec_value > p.last_value + kImportIdle)
+            mem_play_value > p.last_play + idle_need)
             idle.push_back(it);
     }
-    std::sort(idle.begin(), idle.end(), [](auto a, auto b) { return a->second.last_value < b->second.last_value; });
+    std::sort(idle.begin(), idle.end(), [](auto a, auto b) { return a->second.last_play < b->second.last_play; });
     uint64_t freed = 0;
     int n = 0;
     for (auto it : idle) {
@@ -5489,6 +5609,12 @@ void imports_give_back() {   // (pools_mu held)
                  n, (unsigned long long)(freed >> 20), (unsigned long long)(linux_want >> 20),
                  (unsigned long long)(episode_given >> 20), (unsigned long long)(episode_deepest >> 20),
                  (long long)st_imports_evicted, (unsigned long long)(st_import_bytes_evicted >> 20));
+    } else if (ps5_direct_mode) {
+        static int logged_ps5;
+        if (logged_ps5++ < 40 || logged_ps5 % 64 == 0)
+            logf("vk: PS5 direct room %llu MB (< %llu MB): %d idle imports given back (%llu MB); %lld (%llu MB) in all",
+                 (unsigned long long)(ps5_room >> 20), (unsigned long long)(ps5_line >> 20), n,
+                 (unsigned long long)(freed >> 20), (long long)st_imports_evicted, (unsigned long long)(st_import_bytes_evicted >> 20));
     } else {
         static int logged;
         if (logged++ < 40 || logged % 64 == 0)
@@ -5751,6 +5877,7 @@ bool mirror_make(Pool& pool) {
         }
         {   // (longshot) the page table points at the mirror: what the GPU wrote is there, and guest memory has it only after the write-back
             const uint64_t ma = buffer_address(p->mirror);
+            p->mirror_address = ma;   // (BDA1)
             if (p->sparse)
                 sparse_table(*p, ma, 0, p->has.size());   // (and at guest memory where a block has no memory)
             else

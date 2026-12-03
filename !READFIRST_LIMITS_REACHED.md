@@ -1,18 +1,37 @@
 ## LIMITS REACHED
 
 This port runs close to several of the base PS5's limits. They are listed here so it's clear why some settings are what
-they are, and where future work has the least room.
+they are, and where future work has the least room. Updated for 3.0.0.
 
 | Limit | Where it is now | What it means |
 |---|---|---|
-| **Executable's zero-filled data (.bss)** | **171.5 MB of a 176 MB ceiling** | See below. The tightest limit of all |
-| **Memory for the title** | 12,016 MiB, shared by the game, the driver and every texture | 1 GB is always kept free; in the market the lowest free memory is ~650 MB |
-| **One replay thread** | ~8.4 µs a draw; a heavy frame is ~19 ms of replay plus ~11 ms of game work | The frame rate's limit at 2,500+ draws, not the GPU |
+| **Executable's zero-filled data (.bss)** | **~171.5 MB of a 176 MB ceiling** | See below. The tightest limit of all |
+| **Memory for the title** | 12,016 MiB, shared by the game, the driver and every texture | 768 MB is kept free for the game (the texture reserve); under 384 MB the renderer goes into emergency mode. 0 emergencies in the 3.0.0 test runs |
+| **One replay thread** | ~8.4 µs a draw; a heavy frame is ~19 ms of replay plus ~11 ms of game work | The frame rate's limit at 2,500+ draws, not the GPU. Why a native 60 doesn't hold in busy places |
 | **CPU time** | 13 logical CPUs (6.5 cores) of Zen 2, 4 MB of L3 per 4-core cluster | Large tables and record walks miss the cache far more than on a desktop CPU |
+| **GPU time** | ~17.5 ms a game frame (median, 19.8 at the 90th percentile) with FSR 3.1 upscaling and frame generation, of the 33 ms a frame has at 30 | Room at 30, which is what frame generation uses. Not enough for a second render of every frame (see below) |
 | **No mesh shaders** | Task/mesh programs run as compute | A different path, same geometry; costs CPU and GPU time a native path wouldn't |
 | **Texture size** | 1024 texels at most, held in code | 2048 crashed the whole console |
-| **Resolution** | Handheld profile (3D at 1536×864) shown at 1080p | Docked 1080p costs 130–450 MB more; 1440p another ~500 MB. Both ran short in the market |
-| **Shadows** | The console's own shadow resolution | Higher costs memory the title doesn't have |
+| **Resolution** | Shipped: docked 1080p, the 3D at 0.9 (1746×982) upscaled by FSR 3.1 | Native docked 1080p costs 130–450 MB more; native 1440p another ~500 MB. Both ran short in the market |
+| **Shadows** | The console's own shadow resolution, the static shadow map at 75% | Higher costs memory the title doesn't have |
+
+### Frame generation's limits
+
+3.0.0 shows 60 by making the frame between each two of the game's 30 with AMD FSR 3.1's frame interpolation, on the 3D
+without its HUD. It's very good on the world and on characters (they have motion of their own: the skinned and the held
+and moving props are tracked), but any made frame is a guess, so it can't be perfect:
+
+- **See-through glowing effects** (a dead Poe's soul, Navi's halo, some flames and sparkles) are particles with no motion
+  of their own: FSR 3.1 only has the motion of what's behind them, and they can ghost or double when they move fast. An
+  experimental fix that shows them from the real frame (`RX_VK_FG_FX=1`) is in the code but off: it made the game judder
+  when a Poe was on screen.
+- **Link right in front of the camera** (crawlspaces, the camera pushed into a wall) fades out but still writes depth,
+  which gives FSR 3.1 wrong motion there. 2.x/3.0 guard against most of it; a little smear can remain.
+- **Rendered in-between frames** (drawing the game a second time at the midpoint, as Ship of Harkinian does) would have
+  none of this, but a second replay costs about one more frame of GPU time (13–19 ms) and doesn't fit the 33 ms budget.
+- **A smoothed 30 can't feel like 60.** Every way of showing 60 images from a game that draws 30 is a guess of some kind.
+  The raw 30 profiles use a light motion blur (`RX_VK_MBLUR`) instead: every frame shown is a real one, pans don't step,
+  but it still feels like 30. Motion blur can't hide hitches either.
 
 ### The .bss ceiling
 
@@ -22,14 +41,15 @@ already running (kstuff, ftpsrv, ShadowMountPlus, elfldr, klogsrv). With those l
 
 - **Over it, the title doesn't start:** the system answers "Not enough flexible memory to load executable"
   (EXECFAIL 12). On the firmware used for this port, that failure **crashed SceSysCore: the whole console**, not just the title.
-- **Where it stands:** the current build's `.bss` is **171.5 MB**. The link refuses anything over **176 MB**
+- **Where it stands:** the current build's `.bss` is about **171.5 MB**. The link refuses anything over **176 MB**
   (`PS5_BSS_LIMIT_MB`), which leaves room for the payloads and is checked at every build, so a too-big title is never
   made.
 - **How it got there:** after one build crossed the line, the host's large tables were moved from static storage to
-  the heap, which brought `.bss` back under the limit. That leaves about 4.5 MB of margin.
+  the heap, which brought `.bss` back under the limit. That leaves about 4.5 MB of margin. 3.0.0's additions are all on
+  the heap or a few hundred bytes.
 - **What it means for changes:** a new static array, a bigger fixed table or another large `static` buffer can push
   the title over. Anything bigger than a few hundred KB belongs on the heap (allocated at start or on first use), not in
   `.bss`. If the link stops with `.bss ... is over PS5_BSS_LIMIT_MB`, that is the reason. Raising the limit is not the
   fix: it trades a build error for a console that won't start the title, or crashes.
 - Running fewer payloads gives a little more room, but the port doesn't rely on that.
-THIS WAS TESTED WITH SHADOWMOUNT, KSTUFF, FTPSRV, PLDMGR, ELFLDR & KLOGSRV running. HEAVY PAYLOADS LIKE ETAHEN OR OTHER DERIVATIVES UNTESTED WITH THIS TITLE RUNNING.
+THIS WAS TESTED WITH SHADOWMOUNT, KSTUFF, FTPSRV, PLDMGR, ELFLDR & KLOGSRV RUNNING. HEAVY PAYLOADS LIKE ETAHEN OR OTHER DERIVATIVES UNTESTED WITH THIS TITLE RUNNING.

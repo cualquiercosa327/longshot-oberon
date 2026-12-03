@@ -319,6 +319,8 @@ struct State {
     bool native_pq = false;
     float max_luminance = 1.0f;
     bool in_general = false;             ///< the UNDEFINED -> GENERAL barriers have been recorded
+    bool zero_copy_prev = false;         ///< (FSR3_PERF3) caller supplies prev_color: fi_previous_source not allocated/copied
+    bool zero_copy_out = false;          ///< (FSR3_PERF3) caller supplies out_view: made[0] not allocated/copied
 };
 
 State g;
@@ -561,15 +563,18 @@ void make_uniform_layout() {
 
 /// Records one pass: its descriptors pushed at the binding numbers its GLSL fixes them to, then the
 /// sampler it declares (when it declares one), then the dispatch.
+/// (2026-12-02, FSR3_PERF2: fixed stack arrays instead of 3 std::vector heap allocs per pass, and optional barrier
+/// suppression so independent OF + FI passes can execute in the same compute wave on PS5 RDNA2)
 void record_pass(VkCommandBuffer cmd, size_t pass, const Resource* res, size_t count, uint32_t gx,
-                 uint32_t gy, uint32_t gz = 1) {
+                 uint32_t gy, uint32_t gz = 1, bool barrier = true) {
     const PassInfo& info = PASSES[pass];
     const Pipeline& p = g.passes[pass];
-    std::vector<VkDescriptorImageInfo> images(count);
-    std::vector<VkDescriptorBufferInfo> buffers(count);
-    std::vector<VkWriteDescriptorSet> writes;
-    writes.reserve(count + 1);
-    for (size_t i = 0; i < count; i++) {
+    constexpr size_t kMaxBinds = 20;
+    VkDescriptorImageInfo images[kMaxBinds];
+    VkDescriptorBufferInfo buffers[kMaxBinds];
+    VkWriteDescriptorSet writes[kMaxBinds];
+    uint32_t nw = 0;
+    for (size_t i = 0; i < count && nw < kMaxBinds - 1; i++) {
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstBinding = info.binds[i].binding;
         w.descriptorCount = 1;
@@ -584,30 +589,31 @@ void record_pass(VkCommandBuffer cmd, size_t pass, const Resource* res, size_t c
                                                        : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             w.pImageInfo = &images[i];
         }
-        writes.push_back(w);
+        writes[nw++] = w;
     }
     const VkDescriptorImageInfo linear{g.linear, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-    if (info.sampler) {
+    if (info.sampler && nw < kMaxBinds) {
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstBinding = 1000;
         w.descriptorCount = 1;
         w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
         w.pImageInfo = &linear;
-        writes.push_back(w);
+        writes[nw++] = w;
     }
     // (one timed span per pass with RX_VK_PASS_TIMING=1: seventeen dispatches a frame needs a number
     //  per pass name, not another hypothesis about which of them costs)
     const bool timed = gprof_begin(cmd);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
-    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0,
-                              (uint32_t)writes.size(), writes.data());
+    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, nw, writes);
     vkCmdDispatch(cmd, std::max(1u, gx), std::max(1u, gy), std::max(1u, gz));
     if (timed) gprof_end(cmd, std::string("fsr3fi ") + info.name);
-    // (every pass reads what the one before it wrote, and the two pyramids read back their own
-    //  levels across workgroups)
-    memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                   VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                   VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    if (barrier) {
+        // (every pass reads what the one before it wrote, and the two pyramids read back their own
+        //  levels across workgroups)
+        memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    }
 }
 
 /// ffxSpdSetup from ffx_spd.h: the thread group count over a rectangle in 64x64 tiles, the offset of
@@ -686,7 +692,7 @@ uint32_t frames_wanted() {
 }
 
 bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t render_height,
-             VkFormat present_format) {
+             VkFormat present_format, bool allow_alloc, bool zero_copy_prev, bool zero_copy_out) {
     if (!capable() || g.failed) return false;
     if (!width || !height || !render_width || !render_height) return false;
     if (present_format == VK_FORMAT_UNDEFINED) return false;
@@ -719,8 +725,19 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
     const uint32_t n = kMaxMade;
     if (g.ready == n && g.width == width && g.height == height &&
         g.render_width == render_width && g.render_height == render_height &&
-        g.present_format == present_format)
+        g.present_format == present_format &&
+        (zero_copy_prev || g.fi_previous_source.image) &&
+        (zero_copy_out || g.made[0].image))
         return true;
+    // (2026-12-02, FSR3_MEM1) Defer allocating ~87 MB of internal images when free direct memory is below the reserve+band+128 MB
+    // guard, without permanently marking g.failed so it comes up cleanly once room returns.
+    if (!allow_alloc) {
+        static uint64_t deferred = 0;
+        if (deferred++ % 600 == 0)
+            logf("vk: fsr3fi: deferring internal images (%ux%u / %ux%u) while direct memory is short (FSR3_MEM1)",
+                 width, height, render_width, render_height);
+        return false;
+    }
 
     const uint32_t rw = render_width, rh = render_height, uw = width, uh = height;
     // The flow pyramid's levels are halved rounding up, which is not what a mip chain does: the SDK
@@ -771,11 +788,16 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
     made = made && make_image(g.fi_disocclusion_mask, VK_FORMAT_R8G8_UNORM, rw, rh);
     made = made && make_image(g.fi_inpainting_pyramid, VK_FORMAT_R16G16B16A16_SFLOAT, pyramid_w,
                               pyramid_h, pyramid_levels);
-    made = made && make_image(g.fi_previous_source, present_format, uw, uh);
+    if (zero_copy_prev) drop_image(g.fi_previous_source);
+    else made = made && make_image(g.fi_previous_source, present_format, uw, uh);
     made = made && make_image(g.fi_distortion_field, VK_FORMAT_R8G8_UNORM, 1, 1);
-    for (uint32_t i = 0; i < n && made; i++)
-        made = made && make_image(g.made[i], present_format, uw, uh);
-    for (uint32_t i = n; i < kMaxMade; i++) drop_image(g.made[i]);
+    if (zero_copy_out) {
+        for (uint32_t i = 0; i < kMaxMade; i++) drop_image(g.made[i]);
+    } else {
+        for (uint32_t i = 0; i < n && made; i++)
+            made = made && make_image(g.made[i], present_format, uw, uh);
+        for (uint32_t i = n; i < kMaxMade; i++) drop_image(g.made[i]);
+    }
     if (!made) {
         g.failed = true;
         for (Image* t : all_images()) drop_image(*t);
@@ -787,14 +809,17 @@ bool prepare(uint32_t width, uint32_t height, uint32_t render_width, uint32_t re
     g.width = uw, g.height = uh, g.render_width = rw, g.render_height = rh;
     g.present_format = present_format;
     g.ready = n;
+    g.zero_copy_prev = zero_copy_prev;
+    g.zero_copy_out = zero_copy_out;
     g.in_general = false;
     g.first_frame = true;
     g.parity = 0;
     g.of_frame_index = 0;
     logf("vk: fsr3fi: %ux%u from %ux%u inputs, flow %ux%u, pyramid %ux%u with %u levels, %u made "
-         "frame(s) (format %d)",
+         "frame(s) (format %d%s)",
          uw, uh, rw, rh, g.flow_width[0], g.flow_height[0], pyramid_w, pyramid_h, pyramid_levels, n,
-         (int)present_format);
+         (int)present_format,
+         (zero_copy_prev || zero_copy_out) ? ", zero-copy I/O (FSR3_PERF3)" : "");
     return true;
 }
 
@@ -807,11 +832,17 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     if (!(in.camera.device_to_view_depth[1] > 0.0f)) return false;   // (no camera: vk_fsr3_inputs.cpp)
     if (in.native_pq && (!std::isfinite(in.max_luminance) || in.max_luminance <= 0.0f || in.max_luminance > 10000.0f))
         return false;
-    if (!prepare(in.width, in.height, in.render_width, in.render_height, in.color_format))
+    static const bool zero_copy = !getenv("RX_VK_FSR3_ZERO_COPY") || atoi(getenv("RX_VK_FSR3_ZERO_COPY")) != 0;
+    const bool zc_prev = zero_copy && in.prev_color != VK_NULL_HANDLE;
+    const bool zc_out = zero_copy && in.out_view != VK_NULL_HANDLE;
+    if (!prepare(in.width, in.height, in.render_width, in.render_height, in.color_format, in.allow_alloc,
+                 zc_prev, zc_out))
         return false;
 
-    Image& out = g.made[0];
-    if (!out.image) return false;
+    const VkImageView out_view = zc_out ? in.out_view : g.made[0].view;
+    if (!out_view) return false;
+    const VkImageView prev_view = zc_prev ? in.prev_color : g.fi_previous_source.view;
+    if (!prev_view) return false;
 
     const UniformUpload uniforms = uniform_upload(g.frame_stride);
     if (!uniforms.binding) return false;
@@ -991,7 +1022,14 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
     }
 
-    // ---- the optical flow, over this frame's luma and the frame before it ----
+    // ---- the optical flow and frame interpolation passes ----
+    // (2026-12-02, FSR3_PERF2: 6 heavy FI passes have zero data dependency on the optical flow pyramid levels l=6..0, so
+    // pairing them with the tiny 1-2 workgroup OF passes removes 6 full RDNA2 compute pipeline drains and keeps all 36 CUs
+    // busy instead of idling through 15 tiny pyramid barriers. RX_VK_FSR3_WAVE_OVERLAP=0 reverts to strict serial order.)
+    static const bool overlap = [] {
+        const char* e = getenv("RX_VK_FSR3_WAVE_OVERLAP");
+        return !e || atoi(e) != 0;
+    }();
 
     const auto tex = [](const Image& t) { return Resource{t.view}; };
     const auto level = [](const Image& t, uint32_t l) {
@@ -1001,18 +1039,76 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
     const auto groups = [](uint32_t size, uint32_t tile) { return (std::max(1u, size) + tile - 1) / tile; };
     const uint32_t p = g.parity, q = p ^ 1u;
     const Resource color{in.color};
+    const Resource prev_src{prev_view};
+    const Resource out_res{out_view};
+
+    const uint32_t render_x = groups((uint32_t)rw, 8), render_y = groups((uint32_t)rh, 8);
+    const uint32_t display_x = groups((uint32_t)uw, 8), display_y = groups((uint32_t)uh, 8);
+    const uint32_t flow_x = groups(g.flow_width[0], 8), flow_y = groups(g.flow_height[0], 8);
+    const auto pyramid = [](uint32_t l) {
+        const size_t n = g.fi_inpainting_pyramid.levels.size();
+        return Resource{n ? g.fi_inpainting_pyramid.levels[std::min<size_t>(l, n - 1)]
+                          : g.fi_inpainting_pyramid.view};
+    };
+
+    const auto dispatch_fi_reconstruct_dilate = [&] {
+        const Resource res[]{Resource{in.motion}, Resource{in.depth},
+                             tex(g.fi_reconstructed_depth_previous),
+                             tex(g.fi_dilated_motion_vectors), tex(g.fi_dilated_depth), cb_fi};
+        record_pass(cmd, P_FI_RECONSTRUCT_AND_DILATE, res, 6, render_x, render_y);
+    };
+    const auto dispatch_fi_setup = [&] {
+        const Resource res[]{tex(g.of_scd_output),   tex(g.fi_game_mv_x), tex(g.fi_game_mv_y),
+                             tex(g.fi_of_mv_x),      tex(g.fi_of_mv_y),   tex(g.fi_disocclusion_mask),
+                             counters,               cb_fi};
+        record_pass(cmd, P_FI_SETUP, res, 8, render_x, render_y);
+    };
+    const auto dispatch_fi_reconstruct_prev_depth = [&] {
+        const Resource res[]{tex(g.fi_dilated_motion_vectors), tex(g.fi_dilated_depth), color,
+                             tex(g.fi_distortion_field),
+                             tex(g.fi_reconstructed_depth_interpolated), cb_fi};
+        record_pass(cmd, P_FI_RECONSTRUCT_PREVIOUS_DEPTH, res, 6, render_x, render_y);
+    };
+    const auto dispatch_fi_game_mv_field = [&] {
+        const Resource res[]{tex(g.fi_dilated_motion_vectors), tex(g.fi_dilated_depth),
+                             prev_src,                         color,
+                             tex(g.fi_distortion_field),       tex(g.fi_game_mv_x),
+                             tex(g.fi_game_mv_y),              cb_fi};
+        record_pass(cmd, P_FI_GAME_MOTION_VECTOR_FIELD, res, 8, render_x, render_y);
+    };
+    const auto dispatch_fi_game_mv_pyramid = [&] {
+        const Resource res[]{tex(g.fi_game_mv_x), tex(g.fi_game_mv_y), counters,
+                             pyramid(0),  pyramid(1),  pyramid(2),  pyramid(3),  pyramid(4),
+                             pyramid(5),  pyramid(6),  pyramid(7),  pyramid(8),  pyramid(9),
+                             pyramid(10), pyramid(11), pyramid(12), cb_fi, cb_game_pyramid};
+        record_pass(cmd, P_FI_GAME_VECTOR_FIELD_PYRAMID, res, 18, game_groups[0], game_groups[1]);
+    };
+    const auto dispatch_fi_disocclusion = [&] {
+        const Resource res[]{tex(g.fi_game_mv_x),
+                             tex(g.fi_game_mv_y),
+                             tex(g.fi_reconstructed_depth_previous),
+                             tex(g.fi_dilated_depth),
+                             tex(g.fi_reconstructed_depth_interpolated),
+                             tex(g.fi_inpainting_pyramid),
+                             tex(g.fi_distortion_field),
+                             tex(g.fi_disocclusion_mask),
+                             cb_fi};
+        record_pass(cmd, P_FI_DISOCCLUSION_MASK, res, 9, render_x, render_y);
+    };
 
     {   // Two pixels across and two down a thread, which is where the double rounding comes from.
         const Resource res[]{color, level(g.of_luma[p], 0), cb_of(0)};
         record_pass(cmd, P_OF_PREPARE_LUMA, res, 3, groups(groups((uint32_t)uw, 2), 16),
-                    groups(groups((uint32_t)uh, 2), 16));
+                    groups(groups((uint32_t)uh, 2), 16), 1, !overlap);
+        if (overlap) dispatch_fi_reconstruct_dilate();
     }
     {
         const Resource res[]{level(g.of_luma[p], 0), level(g.of_luma[p], 1),
                              level(g.of_luma[p], 2), level(g.of_luma[p], 3),
                              level(g.of_luma[p], 4), level(g.of_luma[p], 5),
                              level(g.of_luma[p], 6), cb_of(0), cb_of_spd};
-        record_pass(cmd, P_OF_LUMINANCE_PYRAMID, res, 9, luma_groups[0], luma_groups[1]);
+        record_pass(cmd, P_OF_LUMINANCE_PYRAMID, res, 9, luma_groups[0], luma_groups[1], 1, !(overlap && !reset));
+        if (overlap && !reset) dispatch_fi_reconstruct_prev_depth();
     }
     {   // Scene change detection: a 3x3 grid of strata, each with its own 256-bin histogram, then
         // one dispatch that compares this frame's histograms with the last frame's.
@@ -1036,127 +1132,91 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
             const Resource res[]{level(g.of_luma[p], (uint32_t)l), level(g.of_luma[q], (uint32_t)l),
                                  tex(g.of_flow[a][l]), tex(g.of_scd_output),
                                  cb_of((uint32_t)l + 1)};
+            const bool pair_setup = overlap && l == (int32_t)kOfLevels - 1;
+            const bool pair_disocc = overlap && !reset && l == (int32_t)kOfLevels - 2;
             // 64 threads a group, each covering four luma pixels across and sixteen rows down.
             record_pass(cmd, P_OF_SEARCH, res, 5, (groups(luma_w, 4) * 16 + 63) / 64,
-                        groups(luma_h, 16));
+                        groups(luma_h, 16), 1, !(pair_setup || pair_disocc));
+            if (pair_setup) dispatch_fi_setup();
+            else if (pair_disocc) dispatch_fi_disocclusion();
         }
         {
             // At the bottom the filter writes the flow the interpolation reads, which is the one
             // resource the two halves of this backend share.
             const Resource out_flow = l == 0 ? tex(g.of_vector) : tex(g.of_flow[b][l]);
             const Resource res[]{tex(g.of_flow[a][l]), out_flow, cb_of((uint32_t)l + 1)};
+            const bool pair_gmv = overlap && !reset && l == (int32_t)kOfLevels - 1;
             record_pass(cmd, P_OF_FILTER, res, 3, groups(g.flow_width[l], 16),
-                        groups(g.flow_height[l], 4));
+                        groups(g.flow_height[l], 4), 1, !pair_gmv);
+            if (pair_gmv) dispatch_fi_game_mv_field();
         }
         if (l > 0) {
             const Resource res[]{level(g.of_luma[p], (uint32_t)l), level(g.of_luma[q], (uint32_t)l),
                                  tex(g.of_flow[b][l]), tex(g.of_flow[b][l - 1]),
                                  tex(g.of_scd_output), cb_of((uint32_t)l + 1)};
+            const bool pair_gpyr = overlap && !reset && l == (int32_t)kOfLevels - 1;
             record_pass(cmd, P_OF_SCALE, res, 6, groups(g.flow_width[l - 1], 4),
-                        groups(g.flow_height[l - 1], 4));
+                        groups(g.flow_height[l - 1], 4), 1, !pair_gpyr);
+            if (pair_gpyr) dispatch_fi_game_mv_pyramid();
         }
     }
 
-    // ---- frame interpolation ----
-
-    const uint32_t render_x = groups((uint32_t)rw, 8), render_y = groups((uint32_t)rh, 8);
-    const uint32_t display_x = groups((uint32_t)uw, 8), display_y = groups((uint32_t)uh, 8);
-    // The flow's own grid, eight blocks a group. The SDK divides the display size by the block size
-    // in floating point and truncates, which loses the last partial block when the display size is
-    // not a multiple of eight; this rounds that block up instead, so the vector field is written
-    // over the whole flow image.
-    const uint32_t flow_x = groups(g.flow_width[0], 8), flow_y = groups(g.flow_height[0], 8);
-    const auto pyramid = [](uint32_t l) {
-        const size_t n = g.fi_inpainting_pyramid.levels.size();
-        return Resource{n ? g.fi_inpainting_pyramid.levels[std::min<size_t>(l, n - 1)]
-                          : g.fi_inpainting_pyramid.view};
-    };
-
-    {   // The SDK records this one from its own prepare entry point, alongside the upscaler; here
-        // there is no upscaler to ride along with, so it opens the interpolation instead. It is what
-        // fills the three resources the SDK calls shared.
-        const Resource res[]{Resource{in.motion}, Resource{in.depth},
-                             tex(g.fi_reconstructed_depth_previous),
-                             tex(g.fi_dilated_motion_vectors), tex(g.fi_dilated_depth), cb_fi};
-        record_pass(cmd, P_FI_RECONSTRUCT_AND_DILATE, res, 6, render_x, render_y);
-    }
-    {   // Zeroes both vector fields and the disocclusion mask, and moves the frame counter the
-        // interpolation reads along -- which is why it runs even on a reset.
-        const Resource res[]{tex(g.of_scd_output),   tex(g.fi_game_mv_x), tex(g.fi_game_mv_y),
-                             tex(g.fi_of_mv_x),      tex(g.fi_of_mv_y),   tex(g.fi_disocclusion_mask),
-                             counters,               cb_fi};
-        record_pass(cmd, P_FI_SETUP, res, 8, render_x, render_y);
+    // ---- frame interpolation (remaining passes) ----
+    if (!overlap) {
+        dispatch_fi_reconstruct_dilate();
+        dispatch_fi_setup();
+        if (!reset) {
+            dispatch_fi_reconstruct_prev_depth();
+            dispatch_fi_game_mv_field();
+            dispatch_fi_game_mv_pyramid();
+        }
     }
     if (!reset) {
         {
-            const Resource res[]{tex(g.fi_dilated_motion_vectors), tex(g.fi_dilated_depth), color,
-                                 tex(g.fi_distortion_field),
-                                 tex(g.fi_reconstructed_depth_interpolated), cb_fi};
-            record_pass(cmd, P_FI_RECONSTRUCT_PREVIOUS_DEPTH, res, 6, render_x, render_y);
-        }
-        {
-            const Resource res[]{tex(g.fi_dilated_motion_vectors), tex(g.fi_dilated_depth),
-                                 tex(g.fi_previous_source),        color,
-                                 tex(g.fi_distortion_field),       tex(g.fi_game_mv_x),
-                                 tex(g.fi_game_mv_y),              cb_fi};
-            record_pass(cmd, P_FI_GAME_MOTION_VECTOR_FIELD, res, 8, render_x, render_y);
-        }
-        {
-            const Resource res[]{tex(g.fi_game_mv_x), tex(g.fi_game_mv_y), counters,
-                                 pyramid(0),  pyramid(1),  pyramid(2),  pyramid(3),  pyramid(4),
-                                 pyramid(5),  pyramid(6),  pyramid(7),  pyramid(8),  pyramid(9),
-                                 pyramid(10), pyramid(11), pyramid(12), cb_fi, cb_game_pyramid};
-            record_pass(cmd, P_FI_GAME_VECTOR_FIELD_PYRAMID, res, 18, game_groups[0],
-                        game_groups[1]);
-        }
-        {
             const Resource res[]{tex(g.of_vector),           tex(g.of_confidence),
-                                 tex(g.fi_dilated_depth),    tex(g.fi_previous_source),
+                                 tex(g.fi_dilated_depth),    prev_src,
                                  color,                      tex(g.fi_of_mv_x),
                                  tex(g.fi_of_mv_y),          cb_fi};
             record_pass(cmd, P_FI_OPTICAL_FLOW_VECTOR_FIELD, res, 8, flow_x, flow_y);
         }
-        {
-            const Resource res[]{tex(g.fi_game_mv_x),
-                                 tex(g.fi_game_mv_y),
-                                 tex(g.fi_reconstructed_depth_previous),
-                                 tex(g.fi_dilated_depth),
-                                 tex(g.fi_reconstructed_depth_interpolated),
-                                 tex(g.fi_inpainting_pyramid),
-                                 tex(g.fi_distortion_field),
-                                 tex(g.fi_disocclusion_mask),
-                                 cb_fi};
-            record_pass(cmd, P_FI_DISOCCLUSION_MASK, res, 9, render_x, render_y);
-        }
+        if (!overlap) dispatch_fi_disocclusion();
     }
-    {   // The frame itself. Where it could not decide a colour it leaves the alpha low, and the two
+    if (!reset || !zc_out) {
+        // The frame itself. Where it could not decide a colour it leaves the alpha low, and the two
         // passes after it fill those pixels in from the pyramid they build over this very output.
-        const Resource res[]{tex(g.fi_game_mv_x),         tex(g.fi_game_mv_y),
-                             tex(g.fi_of_mv_x),           tex(g.fi_of_mv_y),
-                             tex(g.fi_previous_source),   color,
-                             tex(g.fi_disocclusion_mask), tex(g.fi_inpainting_pyramid),
-                             counters,                    tex(out),
-                             cb_fi};
-        record_pass(cmd, P_FI_INTERPOLATE, res, 11, display_x, display_y);
-    }
-    {
-        const Resource res[]{tex(out), counters,
-                             pyramid(0),  pyramid(1),  pyramid(2),  pyramid(3),  pyramid(4),
-                             pyramid(5),  pyramid(6),  pyramid(7),  pyramid(8),  pyramid(9),
-                             pyramid(10), pyramid(11), pyramid(12), cb_fi, cb_frame_pyramid};
-        record_pass(cmd, P_FI_INPAINTING_PYRAMID, res, 17, frame_groups[0], frame_groups[1]);
-    }
-    {   // The present backbuffer and the interpolation source are the same image here: this game has
-        // no separate HUD-less colour, so there is nothing to take the HUD from.
-        const Resource res[]{tex(g.of_scd_output), tex(g.fi_inpainting_pyramid), color, color,
-                             tex(out), cb_fi};
-        record_pass(cmd, P_FI_INPAINTING, res, 6, display_x, display_y);
+        // (FSR3_PERF3: on a reset frame with caller-owned out_view, skip writing the discarded interpolation passes —
+        // optical flow luma/SCD already updated history above and the caller immediately overwrites out_view with a clean repeat!)
+        {
+            const Resource res[]{tex(g.fi_game_mv_x),         tex(g.fi_game_mv_y),
+                                 tex(g.fi_of_mv_x),           tex(g.fi_of_mv_y),
+                                 prev_src,                    color,
+                                 tex(g.fi_disocclusion_mask), tex(g.fi_inpainting_pyramid),
+                                 counters,                    out_res,
+                                 cb_fi};
+            record_pass(cmd, P_FI_INTERPOLATE, res, 11, display_x, display_y);
+        }
+        {
+            const Resource res[]{out_res, counters,
+                                 pyramid(0),  pyramid(1),  pyramid(2),  pyramid(3),  pyramid(4),
+                                 pyramid(5),  pyramid(6),  pyramid(7),  pyramid(8),  pyramid(9),
+                                 pyramid(10), pyramid(11), pyramid(12), cb_fi, cb_frame_pyramid};
+            record_pass(cmd, P_FI_INPAINTING_PYRAMID, res, 17, frame_groups[0], frame_groups[1]);
+        }
+        {   // The present backbuffer and the interpolation source are the same image here: this game has
+            // no separate HUD-less colour, so there is nothing to take the HUD from.
+            // (FSR3_PERF2/PERF3: no trailing barrier here; caller either overlaps fade_fit before its COMPUTE->COMPUTE barrier
+            // or syncs via full_barrier at end of framegen_record)
+            const Resource res[]{tex(g.of_scd_output), tex(g.fi_inpainting_pyramid), color, color,
+                                 out_res, cb_fi};
+            record_pass(cmd, P_FI_INPAINTING, res, 6, display_x, display_y, 1, false);
+        }
     }
 
     // This frame becomes the next one's "previous", and the luma pyramids swap, so the next flow
     // search has the pair it needs. Both happen once a present, not once a made frame.
-    {
-        memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+    if (!zc_prev) {
+        memory_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
                        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                        VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
         const VkImageCopy copy{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
@@ -1165,7 +1225,7 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
         vkCmdCopyImage(cmd, in.color_image, VK_IMAGE_LAYOUT_GENERAL, g.fi_previous_source.image,
                        VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
         memory_barrier(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
     }
     g.parity = q;
@@ -1177,6 +1237,8 @@ bool generate(VkCommandBuffer cmd, const Inputs& in) {
 }
 
 VkImage made_image() { return g.ready ? g.made[0].image : VK_NULL_HANDLE; }
+
+bool ready() { return g.ready != 0 && (g.made[0].image != VK_NULL_HANDLE || g.zero_copy_out); }
 
 void reset() { g.first_frame = true; }
 

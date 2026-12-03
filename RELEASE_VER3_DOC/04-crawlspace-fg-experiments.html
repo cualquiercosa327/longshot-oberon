@@ -1,0 +1,16 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Crawlspace judder under frame generation (experiments, reverted)</title><style>body{background:#0d1117;color:#e6edf3;font:15px/1.55 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:980px;margin:32px auto;padding:0 20px}
+h1{font-size:26px;border-bottom:1px solid #30363d;padding-bottom:8px}h2{font-size:19px;margin-top:30px;border-bottom:1px solid #21262d;padding-bottom:4px}
+code,pre{background:#161b22;border-radius:5px;font:13px Consolas,monospace}code{padding:1px 5px}pre{padding:12px;overflow:auto;border:1px solid #30363d}
+table{border-collapse:collapse;margin:12px 0}td,th{border:1px solid #30363d;padding:6px 10px;vertical-align:top}th{background:#161b22}
+figure{margin:18px 0}figure img{max-width:100%;border:1px solid #30363d;border-radius:6px}figcaption{color:#8b949e;font-size:13px;margin-top:6px}
+.tag{display:inline-block;background:#1f6feb33;color:#79c0ff;border:1px solid #1f6feb;border-radius:12px;padding:0 9px;font-size:12px;margin-right:6px}
+.off{background:#da363333;color:#ff7b72;border-color:#da3633}.ok{background:#23863633;color:#7ee787;border-color:#238636}
+a{color:#58a6ff}</style></head><body><p><a href="README.md">RELEASE_VER3_DOC</a> · Longshot Oberon 3.0.0</p><h1>Crawlspace judder under frame generation (experiments, reverted)</h1><p><span class="tag ">frame generation</span><span class="tag off">reverted</span></p>
+<h2>What was seen</h2>
+<p>Proning through a crawlspace and out into the room: the camera judders and smears on made frames. Partly fixed before (FI_NEAR_GUARD + FI_OF_GUARD, in 3.0: the faded Link right at the camera still writes depth, which feeds FSR 3.1 huge wrong motion; the guards demote it and take the optical flow's colour where the game's motion is broken).</p>
+<figure><img src="img/crawl_exit_room.png" alt="out of the crawlspace into the room: the far room&#x27;s door, frieze and statues are where the made frames tore"><figcaption>out of the crawlspace into the room: the far room's door, frieze and statues are where the made frames tore</figcaption></figure>
+<h2>What was tried</h2>
+<ul><li><b>FI_OF_NEAR</b>: the optical-flow guard only for near-camera motion (its blocks lock onto the wrong repeat on detailed far geometry).</li>
+<li><b>FI_OF_SHIFT</b>: the guard back on far motion only where a 1 px shift doesn't fix the game's sample (for the Poe soul).</li></ul>
+<p>Both were reverted at my request before shipping; the 2.x guards stay as they were. They're kept here because the reasoning is still right: the remaining smear is the guard taking blocky optical-flow colour on detailed far geometry, and fixing it means telling "right motion with edge shimmer" from "wrong motion" per pixel, which can't be done blind. Backups: <code>_port1125b/before_fion</code>, <code>before_poe</code>.</p>
+</body></html>

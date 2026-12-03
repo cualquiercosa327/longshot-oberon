@@ -370,10 +370,13 @@ void dump_image(VkCommandBuffer cmd, Texture* tex, uint32_t level, uint32_t laye
                            it.buffer_alloc, &it.map))
             return;
         full_barrier(cmd);
+        // (DS1: a tracked depth image read in TRANSFER_SRC_OPTIMAL; GENERAL with the switch off)
+        const VkImageLayout src_layout = raw_9e5 ? VK_IMAGE_LAYOUT_GENERAL : ds_layout(tex, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (!raw_9e5) texture_transition_layout(cmd, tex, src_layout);
         const VkBufferImageCopy c{0, 0, 0, {(VkImageAspectFlags)(raw_9e5 ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT), level,
                                             std::min(layer, tex->layers - 1), 1}, {0, 0, 0},
                                   {it.w, it.h, 1}};
-        vkCmdCopyImageToBuffer(cmd, tex->image, VK_IMAGE_LAYOUT_GENERAL, it.buffer, 1, &c);
+        vkCmdCopyImageToBuffer(cmd, tex->image, src_layout, it.buffer, 1, &c);
         host_read_barrier(cmd);
         full_barrier(cmd);
         items.push_back(std::move(it));

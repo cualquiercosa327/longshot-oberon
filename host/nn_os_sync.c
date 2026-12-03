@@ -223,10 +223,15 @@ static void obj_cache_flush(void);
 static int obj_cache_due;   /* (HOS_OBJ_CACHE: a thread's counts are due in the log line: obj_cache_flush) */
 static int mx_ix_on(void);
 static Obj *obj_mutex_ix(uint64_t key);
+/* (2026-12-02, MX_IX_GUARD) On PS5 HOS_MUTEX_IX is on by default and dereferences GP(key + 8), whereas obj_nockpt (the
+   Windows/Linux default) treats key as an opaque hash key without dereferencing it. Guard against bogus low/unmapped
+   guest addresses (e.g. NULL + field_offset = 0x10 in declogs/21.log NuCachedSource2 -> fault 0x1000000018) so they
+   fall back to obj_nockpt instead of SIGSEGVing. */
+static inline int mx_ix_valid(uint64_t key) { return key >= 0x100000ULL && key < (1ULL << 39) - 0x100; }
 static Obj *obj(uint64_t key, int kind) {
     hos_vcore_checkpoint();   /* (virtual cores: every nn::os call, where a better waiter takes the core) */
     if (__atomic_load_n(&obj_cache_due, __ATOMIC_RELAXED)) obj_cache_flush();   /* (HOS_OBJ_CACHE only: below) */
-    if (kind == K_MUTEX && key && mx_ix_on()) return obj_mutex_ix(key);
+    if (kind == K_MUTEX && mx_ix_valid(key) && mx_ix_on()) return obj_mutex_ix(key);
     return obj_nockpt(key, kind);
 }
 /* (PS5_Longshot_Plus #75, after ProsperoHookshot 3ed454af, iaminto, GPL-3.0; ported 2026-11-24. HOS_MUTEX_IX: on by default on
@@ -755,7 +760,7 @@ HLE(_ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi) {
 HLE(_ZN2nn2os13FinalizeMutexEPNS0_9MutexTypeE) {
     if (watched(ARG(0))) watch_log("finalize", ARG(0), 0, c, NULL);
     /* (HOS_MUTEX_IX: the index leaves the game's word as the game left it for the SDK: zero) */
-    if (ARG(0) && mx_ix_on()) __atomic_store_n((uint32_t *)GP(ARG(0) + MX_IX_OFFSET), 0u, __ATOMIC_RELAXED);
+    if (mx_ix_valid(ARG(0)) && mx_ix_on()) __atomic_store_n((uint32_t *)GP(ARG(0) + MX_IX_OFFSET), 0u, __ATOMIC_RELAXED);
     drop(ARG(0));
 }
 HLE(_ZN2nn2os9LockMutexEPNS0_9MutexTypeE) {

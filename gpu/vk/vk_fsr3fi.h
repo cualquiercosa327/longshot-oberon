@@ -60,6 +60,16 @@ struct Inputs {
     /// interval's start; when the last frame given was not the one before this (a present this backend did not see), that
     /// start is not this frame's predecessor and the call is a reset.
     uint64_t sequence = 0;
+
+    /// (2026-12-02, FSR3_MEM1) Whether prepare() may allocate internal images (~87 MB at 1080p) when not yet ready at this
+    /// size. False defers allocation without permanently failing (PS5 fv_room guard).
+    bool allow_alloc = true;
+
+    /// (2026-12-02, FSR3_PERF3) Optional caller-owned previous-frame colour view (GENERAL, SAMPLED, same format/size as color)
+    /// and destination made-frame view (GENERAL, STORAGE | SAMPLED, same format/size as color). When provided, skips allocating
+    /// fi_previous_source / made[0] (-16.6 MB VRAM at 1080p) and eliminates both 1080p full-frame copies + 3 barriers/frame.
+    VkImageView prev_color = VK_NULL_HANDLE;
+    VkImageView out_view = VK_NULL_HANDLE;
 };
 
 /// Whether this device can run the passes: push descriptors, every storage format the SDK's internal images need, and the
@@ -78,6 +88,9 @@ struct Inputs {
 
 /// The made frame of the last `generate`, or null.
 [[nodiscard]] VkImage made_image();
+
+/// Whether the internal images are allocated and ready (distinguishes a reset frame from an unallocated/failed backend).
+[[nodiscard]] bool ready();
 
 /// Forgets the sequence, so the next frame is made with the reset flag set: a cut, a load, a resize.
 void reset();

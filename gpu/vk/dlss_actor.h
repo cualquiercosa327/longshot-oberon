@@ -150,6 +150,16 @@ constexpr uint32_t kPair = 32;
 /// Push::formats: set n has no weights, its one joint weighs 1 (rigid models bound to one bone: Navi's body,
 /// props, held items; with kSingle)
 constexpr uint32_t kNoWeight = 128;
+/// (2026-12-02, ACT4) Push::formats: set n has three influences packed in an RGBA8 weight / RGBA8UI joint attribute
+/// whose unused 4th weight byte is padded with 0xFF (3-bone and 7-bone OoT meshes: e.g. 6cdcf3cf, 2d8d4df6, 105740e6,
+/// 5be95e36, 11ececb5, 2efa53ab, a6d37b70). Without dropping .w, weight sum = 2.00 and vertices launch off-screen.
+constexpr uint32_t kTriple = 512;
+/// (2026-12-02, ACT4) Push::formats: normalize skinned position by total weight sum (fallback if weights sum > 1.25
+/// without a constant 0xFF padding channel)
+constexpr uint32_t kNormWeight = 2048;
+/// (2026-12-02, ACT6) Push::formats: 0-bone rigid mesh (held pots/rocks/crates/doors/platforms) with no vertex joint or
+/// weight attributes; transforms p directly by bone 0 (from u1[0x00..0x2F] or 1-bone u3/u4) with weight 1.0
+constexpr uint32_t kRigid = 4096;
 
 /// The cameras' buffer, 36 words: this frame's camera (as drawn, jittered), the frame before's (its jitter taken off), this
 /// frame's jitter in clip space, the render size

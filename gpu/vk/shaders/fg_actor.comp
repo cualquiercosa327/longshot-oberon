@@ -1,0 +1,54 @@
+#version 450
+// (2026-12-01, AL1) The actor layer for fg_synth3.comp: Link, Navi and the other skinned characters (the temporal chain's actor
+// draws: where the chain's motion is off the camera's alone by over pc.thr output pixels) carried from the new frame to the made
+// frame's time t along their own motion, the nearest surface kept, and their place in the frame before marked.
+// mode 0: clear (atz at the output's size, acta at half); 1: each actor pixel's depth into atz where it lands at t (atomicMax:
+// reversed depth, larger is nearer; float bits + 1, 0 none), and its place in the frame before into acta; 2: the winner of
+// each landing place writes its offset from there back to its new-frame pixel ((1 - t) v) into atoff.
+// Offline (lab10, the shader's logic replayed: _port1125b/al1/al2.py) Link's pixels off by > 24 41 -> 30 % and 28 -> 20 %, the
+// band 19 -> 18 % and 15 -> 11 %, and no see-through second copy of the shield or legs (al2_*.png)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D gmv;    // (the chain's motion, RG16F at the render size: render pixels toward the frame before)
+layout(binding = 1) uniform sampler2D kmv;    // (the camera's alone, the same)
+layout(binding = 2) uniform sampler2D gdep;   // (the depth, R32F reversed, the render size)
+layout(binding = 3, r32ui) uniform coherent uimage2D atz;
+layout(binding = 4, rg16f) uniform writeonly image2D atoff;
+layout(binding = 5, r32ui) uniform writeonly uimage2D acta;
+// (2026-12-01, AL2) each frame's own characters, at half the output's size: written here (mcur) for the next made frame, and the
+// frame before's (mprev) put into acta at the clear. lab12/4runs: the frame before's places as the new frame's characters map
+// back (mode 1) miss every limb the new frame hides (an arm behind the body, a leg folded in a roll): the old limb was taken
+// for ground and pasted in, a faint second pose. pc.prevok: mprev is the frame before's (a gap or the first frame: 0)
+layout(binding = 6, r32ui) uniform readonly uimage2D mprev;
+layout(binding = 7, r32ui) uniform writeonly uimage2D mcur;
+layout(push_constant) uniform P { int w; int h; int mode; float t; float msx; float msy; float thr; int prevok; } pc;
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (g.x >= pc.w || g.y >= pc.h) return;
+    if (pc.mode == 0) {
+        imageStore(atz, g, uvec4(0u));
+        if (all(lessThan(g, imageSize(acta)))) {
+            imageStore(acta, g, uvec4(pc.prevok != 0 ? imageLoad(mprev, g).r : 0u));
+            imageStore(mcur, g, uvec4(0u));
+        }
+        return;
+    }
+    const vec2 p = vec2(g) + 0.5;
+    const ivec2 rs = textureSize(gmv, 0);
+    const ivec2 r = clamp(ivec2(p / vec2(pc.w, pc.h) * vec2(rs)), ivec2(0), rs - 1);
+    const vec2 ms = vec2(pc.msx, pc.msy);
+    const vec2 c = texelFetch(gmv, r, 0).xy, k = texelFetch(kmv, r, 0).xy;
+    const vec2 dv = (c - k) * ms;
+    if (dot(dv, dv) <= pc.thr * pc.thr) return;
+    const vec2 v = -c * ms;   // (from the frame before to the new one: the frame before's place is p - v)
+    if (pc.mode == 1) imageStore(mcur, g / 2, uvec4(1u));   // (AL2: this frame's own characters, for the next)
+    const ivec2 land = ivec2(floor(p - (1.0 - pc.t) * v));
+    if (any(lessThan(land, ivec2(0))) || land.x >= pc.w || land.y >= pc.h) return;
+    const uint z = floatBitsToUint(max(texelFetch(gdep, r, 0).r, 0.0)) + 1u;
+    if (pc.mode == 1) {
+        imageAtomicMax(atz, land, z);
+        const ivec2 a = ivec2(floor((p - v) * 0.5)), hs = imageSize(acta);
+        if (all(greaterThanEqual(a, ivec2(0))) && all(lessThan(a, hs))) imageStore(acta, a, uvec4(1u));
+    } else if (imageLoad(atz, land).r == z) {
+        imageStore(atoff, land, vec4((1.0 - pc.t) * v, 0.0, 0.0));
+    }
+}

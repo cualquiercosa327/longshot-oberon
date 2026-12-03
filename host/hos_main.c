@@ -509,8 +509,8 @@ static void ps5_env_defaults(void) {
         {"RX_VK_EVICT_KEEP", "0"}, {"RX_VK_EVICT_PAUSE_AGE", "1"}, {"RX_VK_LIGHT_CAP", "0"}, {"RX_VK_OCC_QUERIES", "0"},
         {"RX_VK_PRESS_TIERS", "0"}, {"RX_VK_RECORDER", "thread"}, {"RX_VK_TEX_MAX_DIM", "1024"}, {"RX_VK_TEX_SKIP_MB", "32"},
         {"RX_VK_UPLOAD_BUDGET_MS", "20"}, {"RX_VK_VRAM_MB", "1280"},
-        /* 2026-11-26: memory (logs 51-63) */
-        {"HOS_PS5_TEX_RESERVE_MB", "768"}, {"HOS_PS5_MEM_LOW_MB", "384"}, {"HOS_PS5_SWAP_AGE", "60"}, {"RX_VK_IMPORT_CHUNK_MB", "2"},
+        /* 2026-11-26: memory (logs 51-63); 2026-12-02 SWAP_TUNE: HOS_PS5_SWAP_AGE 60 -> 180 (91.log swapped out active-area textures at 60 s -> 121.4 ms hitch) */
+        {"HOS_PS5_TEX_RESERVE_MB", "768"}, {"HOS_PS5_MEM_LOW_MB", "384"}, {"HOS_PS5_SWAP_AGE", "180"}, {"RX_VK_IMPORT_CHUNK_MB", "2"},
         /* 2026-11-26: turn hitches (TP1-TP6, logs 54-63) */
         {"RX_VK_TEX_FIRST_SMALL_MB", "24"}, {"RX_VK_TEX_FIRST_SMALL_CAP", "256"},
         /* 2026-11-26: Longshot #1642 (BG1), #1780, #1994 ports (logs 50-63) */
@@ -1710,7 +1710,64 @@ int hos_oot_opening(Ctx *c, int mode) {
     return 0;
 }
 
+/* (2026-11-28, LS2) The gameplay camera's yaw at each update of Link, for frame generation's fast-turn switch
+   (gpu/vk/vk_framegen.cpp, RX_VK_LSFG_TURN): read only with RX_VK_LSFG on, through range-checked guest reads (the camera
+   manager, its first camera, that camera's view: eye and look-at, as host/oot_state_tap.c's state_camera reads them),
+   stamped with the game's present count. Only this function writes the two values; a reader can see a yaw with the
+   previous stamp, which only delays the switch by a frame. */
+static volatile uint64_t oot_camera_bits, oot_camera_pitch_bits;   /* (LS3: and the pitch, + up, - down) */
+static volatile int64_t oot_camera_frame = -1;
+static uint64_t oot_camera_u64(uint64_t a) {
+    const void *p = a >= 0x100000 ? hos_guest_range(a, 8) : NULL;
+    uint64_t v = 0;
+    if (p) memcpy(&v, p, 8);
+    return v;
+}
+static void oot_camera_note(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RX_VK_LSFG"), *g = getenv("RX_VK_FRAMEGEN");   /* (FP1: and the built-in generator's search) */
+        on = (e && *e && *e != '0') || (g && *g && *g != '0');
+    }
+    if (!on) return;
+    const uint64_t manager = oot_camera_u64(oot_camera_u64(0x84ca6bc0ULL));
+    uint32_t count = 0;
+    const void *cp = manager ? hos_guest_range(manager + 32, 4) : NULL;
+    if (cp) memcpy(&count, cp, 4);
+    const uint64_t cameras = count ? oot_camera_u64(manager + 40) : 0;
+    const uint64_t camera = cameras ? oot_camera_u64(cameras) : 0, view = camera ? oot_camera_u64(camera + 120) : 0;
+    if (!view || oot_camera_u64(view) != 0x84c18a88ULL) return;
+    const void *pe = hos_guest_range(view + 96, 24), *pa = hos_guest_range(view + 120, 24);
+    double eye[3], at[3];
+    if (!pe || !pa) return;
+    memcpy(eye, pe, sizeof eye), memcpy(at, pa, sizeof at);
+    const double x = at[0] - eye[0], y = at[1] - eye[1], z = at[2] - eye[2];
+    if (!(x * x + z * z > 1e-9) || !isfinite(x) || !isfinite(y) || !isfinite(z)) return;
+    const double yaw = atan2(x, z) * 57.29577951308232, pitch = atan2(y, sqrt(x * x + z * z)) * 57.29577951308232;
+    extern volatile LONG64 hos_present_count;   /* (display.c) */
+    uint64_t bits;
+    memcpy(&bits, &yaw, 8);
+    __atomic_store_n(&oot_camera_bits, bits, __ATOMIC_RELAXED);
+    memcpy(&bits, &pitch, 8);
+    __atomic_store_n(&oot_camera_pitch_bits, bits, __ATOMIC_RELAXED);
+    __atomic_store_n(&oot_camera_frame, (int64_t)hos_present_count, __ATOMIC_RELEASE);
+}
+/* The last yaw and pitch, the game's present at which they were read and the game's present now; 0 when none was read */
+int hos_oot_camera(double *yaw, double *pitch, int64_t *frame, int64_t *now) {
+    extern volatile LONG64 hos_present_count;   /* (display.c) */
+    const int64_t f = __atomic_load_n(&oot_camera_frame, __ATOMIC_ACQUIRE);
+    if (f < 0) return 0;
+    uint64_t bits = __atomic_load_n(&oot_camera_bits, __ATOMIC_RELAXED);
+    memcpy(yaw, &bits, 8);
+    bits = __atomic_load_n(&oot_camera_pitch_bits, __ATOMIC_RELAXED);
+    memcpy(pitch, &bits, 8);
+    *frame = f;
+    *now = (int64_t)hos_present_count;
+    return 1;
+}
+
 void hos_oot_lift_player(Ctx *c, uint64_t actor) {
+    oot_camera_note();   /* (LS2: on every platform, before the debug tools' part) */
 #if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
     flight_pose_actor = 0;
     if (recomp_load64(c, actor) != 0x84b45e18ULL) return;
@@ -2421,6 +2478,8 @@ int main(int argc, char **argv) {
                 {"HOS_PS5_TEX_RESERVE_MB", "2048"},
                 {"RX_VK_GPU_HANG_SEC", "3"},
                 {"RX_VK_FRAMEGEN", "0"},
+                {"RX_VK_PRESENT_AHEAD", "0"},   /* (2026-11-28, PA1: on the console a set's presents went out back to back, <7 ms then 33: off, an even 16.7) */
+                {"RX_VK_FG_GAMEMV", "1"},   /* (2026-11-28, GM1: the scene's own motion per pixel where it fits: the stairs' tearing nearly gone on the console, bad pixels 4-6x fewer in 24 dumps) */
                 /* (klog_3: Longshot's compaction gave back 1,376 MB of image blocks over a Kokiri Forest and Deku Tree run; with it
                    off, 33 blocks held 1,056 MB for 390 MB of images. Blocks of 16 MB, its smallest, not 32: less left stranded
                    between two compactions) */

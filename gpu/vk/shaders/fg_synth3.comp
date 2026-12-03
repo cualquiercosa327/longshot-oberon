@@ -1,0 +1,262 @@
+#version 450
+// (GM1) fg_synth2.comp with a second motion for each pixel: the scene's own, the camera's motion through the scene's depth
+// that AMD FSR 3.1's inputs are made of (vk_fsr3_inputs.cpp, shaders/fsr3_prep.comp). As FSR 3.1's frame interpolation does
+// it (ffx_frameinterpolation.h): each pixel is fetched from both frames along both motions, and the pair that agrees is the
+// one taken. The scene's motion is exact for what does not move by itself (walls, the ground, stairs, the sky: all the
+// camera does), where the image search can lock onto a wrong repeat of a repeating pattern (a staircase's steps, a fence,
+// tiles); the image search stays for what moves by itself (Link, people, Navi, effects), where the scene's motion is that
+// of what is behind them. So the scene's motion is taken whenever its two frames agree well enough (pc.trust), or no worse
+// than the search's by pc.bias; else the search's. What stands still is the plain blend before either is asked, as in
+// fg_synth2.comp: the HUD and anything static never move.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D fa;
+layout(binding = 1) uniform sampler2D fb;
+layout(binding = 2) uniform sampler2D flow;
+layout(binding = 3) uniform sampler2D gmv;   // (RG16F at the render size: render pixels toward the frame before, x right, y down)
+layout(binding = 4, rgba8) uniform writeonly image2D dst;
+// (FA1) the two frames' luma at 1/16 (the search's pyramid, pyr.l2): each place's brightness, for fades
+layout(binding = 5) uniform sampler2D la2;
+layout(binding = 6) uniform sampler2D lb2;
+// (cx, cy: the full-size pixels a search vector stands for; sx, sy: the output's pixels per render pixel; show: 1 tints
+// what took the scene's motion green and what took the search's red, for looking at it)
+layout(binding = 7) uniform sampler2D gdep;   // (FS5: the scene's depth at the render size, R32F reversed: larger is nearer)
+layout(push_constant) uniform P { float t; float cx; float cy; float sx; float sy; float trust; float bias; float show; float dilate; float actor; float sharp; float fadefit; float sf; float base; float dark; } pc;
+// (2026-12-01, RB8: the user's request after 12-01: the generator's base back to the lsfg8 build of 11-28, which did not ghost
+// Link or still objects, with the later fixes kept. pc.base 1 (RX_VK_FG_BASE, default 1): the lsfg8 rules for what a made pixel
+// is made of (the sharp agreement test alone, partial agreement blended by its share, the nearer frame as it is where the pair
+// disagrees), with FC1 (transitions' fades), FS3 (sunny stairs), GH2's motion-moved test (low-contrast pans' double image), PI1
+// (ocarina buttons), FS4 (in-scene fades) and CG2's alpha for the gate kept; SM1, GH1, GH2's 0.4-0.8 agreement step, AC1 and
+// SF1/FB1 left out. pc.base 0: the 12-01 morning rules as they were)
+// (2026-12-01, SF1) fg_scatter.comp's fields at half the output's size: the nearest new-frame point's depth (float bits + 1, 0 none)
+// and motion at each place at t, and the nearest depth each place had in the frame before as the new frame shows it
+layout(binding = 9, r32ui) uniform readonly uimage2D sfz;
+layout(binding = 10, rg16f) uniform readonly image2D sfv;
+layout(binding = 11, r32ui) uniform readonly uimage2D sfa;
+// (2026-12-01, FC1) fg_fade_fit.comp's models (R32UI, floats as bits): 8-11 the new scene against the last along the scene's motion,
+// new = g * last + o; 15 its mark
+layout(binding = 8, r32ui) uniform readonly uimage2D fpar;
+// (FC1) each frame's pictures brought to the made frame's brightness: the frame before's c * FA.x + FA.y, the new one's c * FB.x +
+// FB.y (1, 0 without a fade); and how much each frame's picture says (a frame faded near black says little: KS)
+vec2 FA = vec2(1.0, 0.0), FB = vec2(1.0, 0.0);
+vec2 KS = vec2(1.0, 1.0);
+vec3 nA(vec3 c) { return c * FA.x + FA.y; }
+vec3 nB(vec3 c) { return c * FB.x + FB.y; }
+// (2026-12-02, DK1, RX_VK_FG_DARK=<floor>, opt-in: the user: Link ghosts at night and before dark backgrounds, the darker the worse.
+// Every test here is an absolute difference of the encoded 0..1 values: in the dark a moving figure differs from what it covers by
+// under 0.03 (counted as not moved: the plain blend of both frames, two see-through copies) and a pair along a wrong vector agrees
+// (two dark samples close in value: blended, a ghost). The differences are scaled up where the pair is dark: by 0.25 / its
+// brightest channel, from 1 at 0.25 and brighter to 0.25 / floor at most. pc.dark 0: off)
+float dk(vec3 x, vec3 y) {
+    if (pc.dark <= 0.0) return 1.0;
+    return max(1.0, 0.25 / max(pc.dark, max(max(x.r, max(x.g, x.b)), max(y.r, max(y.g, y.b)))));
+}
+vec2 fl(ivec2 q) { return texelFetch(flow, clamp(q, ivec2(0), textureSize(flow, 0) - 1), 0).xy; }
+float gap(vec3 x, vec3 y) { const vec3 d = abs(x - y); return max(d.r, max(d.g, d.b)); }
+// (2026-11-28, FA1) The two frames' agreement through a fade: an area change's fades to and from black (and the game's
+// light changing) change every pixel's brightness between the frames, every motion's pair disagreed, and the made frames
+// were the frame before repeated: the game's rate, in every fade. Here the pair is also compared with the frame before
+// scaled by how much brighter its place got (the 1/16 lumas' ratio there), and the better of the two counts: a pair that
+// agreed agrees still; a pair that differs only by its place's brightness agrees too
+float gapf(vec3 a, vec3 b, vec2 pa, vec2 pb, vec2 size) {
+    const float la = textureLod(la2, pa / size, 0.0).r * FA.x + FA.y, lb = textureLod(lb2, pb / size, 0.0).r * FB.x + FB.y;
+    const float r = clamp((lb + 0.02) / (la + 0.02), 0.25, 4.0);
+    return min(gap(a, b), gap(a * r, b));
+}
+// (the scene's motion at q, a full-size position in the new frame, as this file's vectors go: from the last frame to the new)
+// (2026-11-30, FS5) pc.dilate: the motion of the nearest surface among the 3x3 render texels around q, not the bilinear mix of
+// four. At a depth edge (a step's nose over the riser behind it, a roof against the sky) the mix is half of each surface's
+// motion, which fits neither: the pixel took the image search's vector there, a block of 8x8, the steps' broken lines on the
+// sunny stairs. Offline on transition/019: the stairs' pixels taking the search 3.7 % -> 2.8 %, their misfits 1.32 -> 1.04 %
+// (with RX_VK_FG_GAMEMV_TRUST=0.16 and _BIAS=0.06 as well: 1.25 % taking the search)
+vec2 gm(vec2 q, vec2 size) {
+    if (pc.dilate < 0.5) return -textureLod(gmv, q / size, 0.0).xy * vec2(pc.sx, pc.sy);
+    const ivec2 rs = textureSize(gmv, 0);
+    const ivec2 r = clamp(ivec2(floor(q / vec2(pc.sx, pc.sy))), ivec2(0), rs - 1);
+    ivec2 best = r;
+    float bd = texelFetch(gdep, r, 0).r;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            const ivec2 k = clamp(r + ivec2(x, y), ivec2(0), rs - 1);
+            const float d = texelFetch(gdep, k, 0).r;
+            if (d > bd) { bd = d; best = k; }
+        }
+    return -texelFetch(gmv, best, 0).xy * vec2(pc.sx, pc.sy);
+}
+// (2026-11-28, SM1) The same agreement over a softened pair: each frame's sample averaged with its neighbours (four bilinear
+// taps 0.75 px off: about 3x3 texels). Fog, haze and dithered effects (a corridor's light in a fade, lsfg8's video) differ
+// texel by texel between the frames while agreeing as areas, and the sharp test alone took the pair here and the repeated
+// frame there: salt-and-pepper specks. The softer of the two answers counts (its gap * 1.25, so a sharp misfit still shows)
+vec3 soft(sampler2D s, vec2 q, vec2 size) {
+    return 0.25 * (textureLod(s, (q + vec2(-0.75, -0.75)) / size, 0.0).rgb + textureLod(s, (q + vec2(0.75, -0.75)) / size, 0.0).rgb +
+                   textureLod(s, (q + vec2(-0.75, 0.75)) / size, 0.0).rgb + textureLod(s, (q + vec2(0.75, 0.75)) / size, 0.0).rgb);
+}
+// (2026-11-30, SH1, RX_VK_FG_SHARP=1, opt-in until measured) Catmull-Rom in place of the bilinear fetch for the samples a made
+// pixel is made of: the measuring runs' pans (fvA/fvb) came out soft all over, each made pixel the bilinear mix of four. The
+// five-fetch form (the corners left out), q a full-size position, pixel centres at .5
+vec3 cr(sampler2D s, vec2 q, vec2 size) {
+    if (pc.sharp < 0.5) return textureLod(s, q / size, 0.0).rgb;
+    const vec2 tc = q - 0.5, f = tc - floor(tc), c = floor(tc) + 0.5;
+    const vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)),
+               w3 = f * f * (-0.5 + 0.5 * f);
+    const vec2 w12 = w1 + w2, t12 = c + w2 / w12, t0 = c - 1.0, t3 = c + 2.0;
+    vec3 r = textureLod(s, vec2(t12.x, t0.y) / size, 0.0).rgb * w12.x * w0.y +
+             textureLod(s, vec2(t0.x, t12.y) / size, 0.0).rgb * w0.x * w12.y +
+             textureLod(s, t12 / size, 0.0).rgb * w12.x * w12.y +
+             textureLod(s, vec2(t3.x, t12.y) / size, 0.0).rgb * w3.x * w12.y +
+             textureLod(s, vec2(t12.x, t3.y) / size, 0.0).rgb * w12.x * w3.y;
+    const float n = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return clamp(r / n, 0.0, 1.0);
+}
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 d = imageSize(dst);
+    if (any(greaterThanEqual(g, d))) return;
+    const float t = pc.t;
+    // (2026-12-01, FC1: a fade the game draws into its scene, or its light changing as a whole: every pixel's brightness differs
+    // between the two frames, both motions' pairs disagreed, the nearer frame's pixel was taken (FS4 brought it only an eighth
+    // toward the other's brightness), and the made frame was a patchwork at either frame's brightness, or the fade gate made it
+    // the frame before: the fade at 30. fg_fade_fit.comp fits the new scene against the last along the scene's motion as one
+    // model, new = g * last + o (Link and effects fall out of its second round); here both frames' pictures are brought to the
+    // made frame's brightness on that model before anything is compared or blended: the frame before's by t of the way, the new
+    // one's back by 1 - t. The pairs then agree as without a fade, and every made pixel, whichever frame it came from, is at the
+    // fade's in-between. Taken only for a clear change (g off 1 by over 4-10 %, or o by over 1.3-3.3 %) that most of the
+    // picture fits (55-75 % of the samples). RX_VK_FG_FADEFIT=0: off)
+    if (pc.fadefit > 0.5 && imageLoad(fpar, ivec2(15, 0)).r == 0xFADE0001u) {
+        const float fg_ = uintBitsToFloat(imageLoad(fpar, ivec2(8, 0)).r), fo = uintBitsToFloat(imageLoad(fpar, ivec2(9, 0)).r);
+        const float share = uintBitsToFloat(imageLoad(fpar, ivec2(10, 0)).r), n = uintBitsToFloat(imageLoad(fpar, ivec2(11, 0)).r);
+        const float w = smoothstep(0.04, 0.10, max(abs(fg_ - 1.0), 3.0 * abs(fo))) * smoothstep(0.55, 0.75, share) * step(64.0, n);
+        if (w > 0.0 && fg_ == fg_ && fo == fo) {   // (not NaN)
+            const float gg = mix(1.0, clamp(fg_, 0.05, 20.0), w), oo = mix(0.0, clamp(fo, -0.5, 0.5), w);
+            FA = vec2(1.0 + t * (gg - 1.0), t * oo);
+            FB = vec2(FA.x / gg, FA.y - oo * FA.x / gg);
+            KS = vec2(min(1.0, 2.0 / gg), min(1.0, 2.0 * gg));   // (into black the new frame says little; out of it the last)
+        }
+    }
+    // (FC1: the new frame's share of a blend at t, each frame weighted by what it says: t without a fade)
+    const float tb = t * KS.y / max((1.0 - t) * KS.x + t * KS.y, 1e-4);
+    const vec3 a0 = nA(texelFetch(fa, g, 0).rgb), b0 = nB(texelFetch(fb, g, 0).rgb);
+    const vec3 still = mix(a0, b0, tb);
+    const vec2 p = vec2(g) + 0.5;
+    const vec2 size = vec2(d);
+    // (2026-11-30, GH2: the user's Kakariko pan, left-right-left: the pillar with the fruit basket and the flags came out twice in
+    // the made frames, a see-through copy where each frame had it. Where the two frames differ little at a pixel (wood over a
+    // wall of much the same colour), "moved" stayed under 1 and the made pixel was partly the plain blend of the two frames:
+    // two copies of everything the camera carried past. Where the scene's own motion here is over a pixel, the pixel has moved,
+    // whatever its colours: it goes along the motion. And a pair that only partly agrees no longer mixes its two samples in by
+    // that part (a second, fainter copy where the vector was off): under 0.4 agreement the nearer frame's sample alone)
+    float moved = smoothstep(0.03, 0.09, gap(a0, b0) * dk(a0, b0));   // (DK1)
+    if (moved < 1.0) moved = max(moved, smoothstep(0.75, 1.5, length(gm(p, size))));
+    if (moved <= 0.0) { imageStore(dst, g, vec4(clamp(still, 0.0, 1.0), 1.0)); return; }
+    // the search's vector, as fg_synth2.comp
+    const vec2 fp = p / vec2(pc.cx, pc.cy) - 0.5;
+    const ivec2 i = ivec2(floor(fp));
+    const vec2 w = fp - floor(fp);
+    const vec2 vs = mix(mix(fl(i), fl(i + ivec2(1, 0)), w.x), mix(fl(i + ivec2(0, 1)), fl(i + ivec2(1, 1)), w.x), w.y);
+    // the scene's: its motion is the new frame's, at where this pixel is in the new frame (p + (1 - t) v): found by two steps
+    vec2 vg = gm(p, size);
+    vg = gm(p + (1.0 - t) * vg, size);
+    vg = gm(p + (1.0 - t) * vg, size);
+    // (2026-12-01, SF1: Link's legs and shield, a pillar's edge torn or ghosted in the made frames. The walk above lands on whichever
+    // surface it meets first at a moving silhouette. fg_scatter.comp carried every new-frame point to its place at t and kept the
+    // nearest: where one landed here, its motion is the made pixel's. Holes (nothing landed) keep the walk's. RX_VK_FG_SCATTER=0: off)
+    const ivec2 shs = imageSize(sfz);
+    bool hit = false;   // (FB1: a new-frame point landed here at t)
+    if (pc.sf > 0.5) {
+        const ivec2 sc = clamp(ivec2(p * 0.5), ivec2(0), shs - 1);
+        if (imageLoad(sfz, sc).r != 0u) vg = imageLoad(sfv, sc).xy, hit = true;
+    }
+    const vec2 sa = p - t * vs, sb = p + (1.0 - t) * vs;
+    const vec2 ga = p - t * vg, gb = p + (1.0 - t) * vg;
+    const vec3 as = nA(cr(fa, sa, size)), bs = nB(cr(fb, sb, size));   // (SH1; FC1)
+    const vec3 ag = nA(cr(fa, ga, size)), bg = nB(cr(fb, gb, size));
+    const bool rb = pc.base > 0.5;   // (RB8: lsfg8's rules)
+    float es = gapf(as, bs, sa, sb, size), eg = gapf(ag, bg, ga, gb, size);   // (FA1)
+    if (!rb) {   // (SM1: not in lsfg8)
+        es = min(es, 1.25 * gapf(nA(soft(fa, sa, size)), nB(soft(fb, sb, size)), sa, sb, size));
+        eg = min(eg, 1.25 * gapf(nA(soft(fa, ga, size)), nB(soft(fb, gb, size)), ga, gb, size));
+    }
+    es *= dk(as, bs), eg *= dk(ag, bg);   // (DK1)
+    // (2026-11-30, PI1: the ocarina's "Practice/Reset audio input" buttons and its prompts popping in over a still view came out
+    // torn in the made frames, outlines and dotted strips (the user's screenshot). Nothing there moves: the scene's motion is
+    // nil, the pair at the pixel differs only because the button appeared, and the image search, finding no match, locked onto
+    // an edge nearby and fetched strips of it. Where the scene stands still here and the search's pair does not agree either,
+    // the scene's (nil) motion is taken: the nearer frame's pixel as it is, the button whole or not at all)
+    // (2026-11-30, AC1, RX_VK_FG_ACTOR=1, opt-in) Link, the Stalchildren and the other skinned characters carry their own motion in
+    // the scene's (the temporal chain's actor draws: "the skinned draws' own in it"), but a limb that turns or a body whose shading
+    // changes misses the pair's 0.08 test and took the image search's vector, or the nearer frame: those characters stepped
+    // closer to 30 than the world around them. Where the scene's motion here differs from its surroundings' by over a pixel (a
+    // thing moving on its own, or a depth edge, where the scene's motion is right too), it is taken unless its pair is far off
+    bool actor = false;
+    if (pc.actor > 0.5 && !rb) {   // (RB8: AC1 left out)
+        const vec2 vn = 0.25 * (gm(p + vec2(12.0, 0.0), size) + gm(p - vec2(12.0, 0.0), size) + gm(p + vec2(0.0, 12.0), size) +
+                                gm(p - vec2(0.0, 12.0), size));
+        actor = dot(vg - vn, vg - vn) > 1.0;
+    }
+    // (SF1: the surface the scene's motion fetches was hidden in the frame before (the frame before's depth there, as the new frame
+    // shows it, is nearer than this surface's by over 5 %): its pair cannot agree, and the frame before's sample is whatever hid it
+    // (a piece of the leg that has moved on). The scene's motion is taken anyway, with the new frame's sample alone, below)
+    bool occ = false;
+    if (pc.sf > 0.5 && !rb && eg > pc.trust) {   // (RB8: SF1 left out)
+        const uint zab = imageLoad(sfa, clamp(ivec2(ga * 0.5), ivec2(0), shs - 1)).r;
+        if (zab != 0u) {
+            const float zs = max(textureLod(gdep, gb / size, 0.0).r, 0.0);
+            occ = uintBitsToFloat(zab - 1u) > zs * 1.05 + 1e-7;
+        }
+    }
+    // (2026-12-01, FB1: lab10, the user's Link dump: Link see-through and torn in the made frames, a second, faint shield where it
+    // had been. Where the field put a new-frame surface in front here at t and its pair disagrees (the frame before shows
+    // something else there: what hid it, a limb before it turned, a shield before it swung), the pair's blend, or the frame
+    // before's sample as the nearer one at t = 0.5, made the see-through copy. The new frame's sample along the field's motion is
+    // that surface as it is: taken alone. Offline, 4 Link dumps against the measuring mode's truth (pixels off by over 24/255,
+    // summed %): Link 112.4 -> 89.7, Navi 133.5 -> 109.8, the ground 4.04 -> 2.80, every moving pixel 7.73 -> 5.96; 15 older
+    // dumps 59.4 -> 47.0 but the Lens of Truth's eye opening (its iris drawn into the scene, no motion: the new frame's larger).
+    // pc.sf 2: SF1's fields with FB1; 1: the fields alone (RX_VK_FG_FIELDB=0))
+    const bool fbk = pc.sf > 1.5 && !rb && hit && eg > pc.trust;   // (RB8: FB1 left out)
+    const bool game = eg <= pc.trust || eg <= es + pc.bias || (es > 0.10 && dot(vg, vg) < 0.25) || (actor && eg <= 0.30) || occ || fbk;
+    const vec2 pa = game ? ga : sa, pb = game ? gb : sb;
+    const vec3 a = fbk ? bg : game ? ag : as, b = game ? bg : bs;
+    // (2026-11-30, FS3: sunny repeating stone. Taking the scene's own motion (static ground and walls: exact from depth and the two
+    // cameras) the pair still differs by its sub-pixel sampling, and on bright, sharp, repeating steps that crossed the absolute
+    // 0.05-0.16: the pixel took the nearer frame, block by block (the user's Kakariko stairs in the day; at night the same misfit is
+    // dim and agreed). With the scene's motion the misfit is measured against the pair's own brightness (as at 0.25 and darker)
+    // and with a wider band, 0.10-0.25: offline on the stairs' dump (transition/019) the steps' disagreeing pixels 1.38 % -> 0.46 %,
+    // the legs on the same motion unchanged. The search's vector keeps the absolute test)
+    float eu = game ? eg : es;
+    if (game) eu *= 0.25 / max(0.25, max(max(a.r, max(a.g, a.b)), max(b.r, max(b.g, b.b))));
+    float agree = 1.0 - (game ? smoothstep(0.10, 0.25, eu) : smoothstep(0.05, 0.16, eu));
+    vec3 moving = mix(a, b, tb);   // (FC1: tb is t without a fade)
+    // (FP3) near the picture's edges, the frame whose place is inside the picture alone
+    const bool ina = all(greaterThanEqual(pa, vec2(0.5))) && all(lessThanEqual(pa, size - 0.5));
+    const bool inb = all(greaterThanEqual(pb, vec2(0.5))) && all(lessThanEqual(pb, size - 0.5));
+    if (ina != inb) moving = ina ? a : b, agree = 1.0;
+    if (occ) moving = b, agree = 1.0;   // (SF1: hidden in the frame before: the new frame's sample alone)
+    if (fbk) moving = bg, agree = 1.0;   // (FB1)
+    // (2026-11-28, GH1) Where the pair disagrees, the nearer frame's pixel along the motion (inside the picture), not the
+    // nearer frame's pixel where it is: with the camera turning everything has moved, and the frame as it was mixed into a
+    // part-agreeing moved pair was a second copy of every edge (hookshot dump 8: the workers' heads twice, 6 % of the moving
+    // pixels part-agreeing in a busy pan). A wrong vector now gives one copy in a slightly wrong place, not two
+    // (RB8: lsfg8: the nearer frame's pixel where it is, as fg_synth2.comp)
+    const bool nearA = rb ? t <= 0.5 : (t <= 0.5 ? ina : !inb);
+    vec3 near = rb ? (nearA ? a0 : b0) : nearA ? a : b;
+    // (2026-11-30, FS4: a fade the game draws in its scene (not a layer after the upscale, which fg_hud_composite handles: FS2),
+    // with the camera moving. Most moving pixels disagree there, took the nearer frame's pixel whole, and the made frame came out at
+    // that frame's brightness: the fade stepped at 30, in equal pairs (the user's song and transition videos). The nearer frame's
+    // pixel is brought toward the other frame's brightness by t, with FA1's ratio of the two places' 1/16 lumas)
+    {
+        const vec2 qa = rb ? p : pa, qb = rb ? p : pb;   // (RB8: the nearer pixel is where it is: its place's lumas)
+        const float la = textureLod(la2, qa / size, 0.0).r * FA.x + FA.y, lb = textureLod(lb2, qb / size, 0.0).r * FB.x + FB.y;   // (FC1)
+        // (a fade moves a few % a game frame (the video: 56, 55, 54 ...); 0.8-1.25 holds it whole and keeps a bright thing
+        // crossing a dark one (a ratio of up to 4 there) from scaling the pixel it leaves by more than an eighth)
+        const float r = clamp((lb + 0.02) / (la + 0.02), 0.8, 1.25);
+        near *= nearA ? mix(1.0, r, t) : mix(1.0 / r, 1.0, t);
+        // (the last step into black, or the first out of it: one of the two places black at 1/16. The nearer frame's pixel kept the
+        // lit one's brightness there: specks of the bright archway on the black (the tunnel's transition). Its in-between is the
+        // two samples blended by t, as the fade itself is)
+        if (min(la, lb) < 0.02) near = rb ? still : mix(a, b, tb);
+    }
+    // (RB8: lsfg8: a pair's samples blended in by its agreement share; GH2's 0.4-0.8 step not taken)
+    vec3 o = clamp(mix(mix(still, near, moved), moving, moved * (rb ? agree : smoothstep(0.4, 0.8, agree))), 0.0, 1.0);   // (GH2; FC1: clamped)
+    if (pc.show > 0.5) o = mix(o, game ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), 0.35 * moved);
+    // (2026-11-30, CG2) alpha: 1 still, 0.5 moved and explained, 0 moved and not (fg_gate.comp counts them; it sets alpha 1 again)
+    imageStore(dst, g, vec4(o, moved < 0.5 ? 1.0 : agree >= 0.5 ? 0.5 : 0.0));
+}

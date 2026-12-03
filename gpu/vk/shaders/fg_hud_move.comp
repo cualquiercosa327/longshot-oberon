@@ -1,0 +1,77 @@
+#version 450
+// (2026-11-28, HM1) fg_hud_composite.comp for HUD that moves with the world: the speech bubbles over the people in the
+// overworld, which the game draws after its upscale as it does its HUD. A fixed HUD (hearts, the minimap, counts) stays
+// where it is from frame to frame, and its see-through layer is learned (fg_hud_layer.comp); a bubble moves with the scene,
+// so its layer is never known and the made frame took the bubble of the new game frame where the new frame has it: the
+// bubbles stepped at the game's rate over a scene that moved at the screen's, and where one had been, the made frame showed
+// the presented pixel (the bubble's box) or nothing of it. Here a HUD pixel of the new frame is "moving" when the frame
+// before has the same HUD pixel where the scene's motion (the camera's and the actors', vk_fsr3_inputs.h) puts it, and not
+// where it is now. A moving HUD pixel is laid at its place in between (both game frames' pixels along that motion, blended),
+// and where a moving one was in the new frame but has not got to yet, the made frame's own scene shows. Everything else as
+// fg_hud_composite.comp (the RGBA8 layer).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform image2D made;       // the made frame (the HUD-less frames' interpolation), written over
+layout(binding = 1) uniform sampler2D shown;           // the new game frame as presented (RGBA8)
+layout(binding = 2) uniform sampler2D layer;           // fg_hud_layer.comp's B and T (RGBA8 packed)
+layout(binding = 3) uniform sampler2D shown_prev;      // the game frame before, as presented
+layout(binding = 4) uniform sampler2D scene_prev;      // the HUD-less frames: the frame before's
+layout(binding = 5) uniform sampler2D scene_cur;       // and the new one's
+layout(binding = 6) uniform sampler2D gmv;             // the scene's motion (RG16F, render pixels toward the frame before)
+layout(push_constant) uniform P { ivec2 size; float t; float sx; float sy; int pq; } pc;
+
+float srgb1(float v) {
+    v = clamp(v, 0.0, 1.0);
+    return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+vec3 srgb(vec3 v) { return vec3(srgb1(v.r), srgb1(v.g), srgb1(v.b)); }
+float linear1(float v) { return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4); }
+vec3 linear(vec3 v) { return vec3(linear1(v.r), linear1(v.g), linear1(v.b)); }
+vec3 hud_over(vec3 m, vec3 s, vec4 l, bool pq) {
+    if (l.a < 0.0) return s;
+    if (pq) return clamp(l.rgb + l.a * m, 0.0, 1.0);
+    return srgb(l.rgb + l.a * linear(m));
+}
+vec4 unpack_layer(vec4 p) {
+    if (p.a < 0.5 / 255.0) return vec4(0.0, 0.0, 0.0, -1.0);
+    return vec4(p.rgb * p.rgb, (p.a * 255.0 - 1.0) / 254.0);
+}
+float gap(vec3 a, vec3 b) { const vec3 d = abs(a - b); return max(d.r, max(d.g, d.b)); }
+
+ivec2 at(vec2 q) { return clamp(ivec2(floor(q)), ivec2(0), pc.size - 1); }
+// (a HUD pixel: the presented frame differs from its HUD-less one there)
+bool hud_cur(ivec2 q) { return gap(texelFetch(shown, q, 0).rgb, texelFetch(scene_cur, q, 0).rgb) > 1.5 / 255.0; }
+bool hud_prev(ivec2 q) { return gap(texelFetch(shown_prev, q, 0).rgb, texelFetch(scene_prev, q, 0).rgb) > 1.5 / 255.0; }
+// (the scene's motion at q, full-size pixels, from the frame before to the new one)
+vec2 gm(vec2 q) { return -textureLod(gmv, q / vec2(pc.size), 0.0).xy * vec2(pc.sx, pc.sy); }
+// (the new frame's HUD pixel at q came with the scene by v from the frame before, and is not one that stayed)
+bool moving(ivec2 q, vec2 v) {
+    if (!hud_cur(q) || dot(v, v) < 2.25) return false;   // (under 1.5 px of motion: nothing to tell apart)
+    const vec3 c = texelFetch(shown, q, 0).rgb;
+    const ivec2 qp = at(vec2(q) + 0.5 - v);
+    const bool came = hud_prev(qp) && gap(texelFetch(shown_prev, qp, 0).rgb, c) < 0.08;
+    const bool stayed = hud_prev(q) && gap(texelFetch(shown_prev, q, 0).rgb, c) < 0.08;
+    return came && !stayed;
+}
+
+void main() {
+    const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, pc.size))) return;
+    const float t = pc.t;
+    const vec2 p = vec2(g) + 0.5;
+    // (the scene's motion here, at its place in the new frame: two steps, as fg_synth3.comp)
+    vec2 v = gm(p);
+    v = gm(p + (1.0 - t) * v);
+    v = gm(p + (1.0 - t) * v);
+    const ivec2 qb = at(p + (1.0 - t) * v);   // (where this pixel is in the new frame, moving with the scene)
+    if (moving(qb, v)) {   // (a moving HUD pixel arrives here: both frames' along the motion)
+        const ivec2 qa = at(p - t * v);
+        imageStore(made, g, vec4(mix(texelFetch(shown_prev, qa, 0).rgb, texelFetch(shown, qb, 0).rgb, t), 1.0));
+        return;
+    }
+    vec4 l = texelFetch(layer, g, 0);
+    if (l == vec4(0.0, 0.0, 0.0, 1.0)) return;   // (no HUD: the made pixel, untouched)
+    if (moving(g, v)) return;   // (the new frame's moving HUD is not here yet: the made frame's scene)
+    l = unpack_layer(l);
+    const vec3 m = imageLoad(made, g).rgb;
+    imageStore(made, g, vec4(hud_over(m, texelFetch(shown, g, 0).rgb, l, pc.pq != 0), 1.0));
+}

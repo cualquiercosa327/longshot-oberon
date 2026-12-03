@@ -16,11 +16,11 @@
 #
 # --jobs N           compile N files at once (default: one per 6 GB of memory, at most your cores)
 # --out DIR          also copy the finished PPSA93339 folder into DIR
-# --skip-hash-check  build from a .nup that fails those checks (unsupported)
+# --skip-hash-check  on by default since 3.0.0 (see below); still taken, it changes nothing
 set -euo pipefail
 
 TITLE_ID=PPSA93339
-VERSION=2.0.0
+VERSION=3.0.0
 # (the game's program as the build lifts it, decompressed: the same from any good dump of 1.1.1)
 EXEFS_SHA256="2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de  main
 94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7  main.npdm
@@ -32,7 +32,9 @@ die() { printf '\nbuild: %s\n' "$*" >&2; exit 1; }
 step() { printf '\n==> %s\n' "$*"; }
 note() { printf '    %s\n' "$*"; }
 
-game= out= jobs= skip_hash=
+# (3.0.0) The hash check is skipped by default: players with good dumps were told theirs was wrong. The build says so when it
+# starts. A damaged dump then shows up in the game itself (crashes or wrong pictures), not here
+game= out= jobs= skip_hash=1
 while (( $# )); do
     case $1 in
         --jobs) jobs=${2:?--jobs takes a number}; shift ;;
@@ -107,7 +109,8 @@ step "your game file"
 check="$root/work/.nup-checked"
 mark="$(stat -c '%s %Y' -- "$game") $game"
 if [[ -n $skip_hash ]]; then
-    note "not checked (--skip-hash-check)"
+    note "not checked: this build runs with --skip-hash-check by default (3.0.0). If the game crashes or shows wrong"
+    note "pictures, check your dump first."
 elif [[ $(cat "$check" 2> /dev/null) == "$mark" ]]; then
     note "checked already"
 else
@@ -126,7 +129,11 @@ exefs_ok() {   # the extracted program is the one this build is for
 }
 
 step "the game's program: read out of the .nup and translated to C (5 to 15 minutes)"
-lift_mark="$mark $(sha256sum nx2/lift.py nx2/oot_patches.py nx2/split_hot.py ps5/profiles/hot_funcs_longshot_v3.txt | sha256sum | cut -c1-16)"
+# (LF1: the lift's passes and their switches are in the key too, so OOT_LIFT_FAST or an A64_* change translates the game again)
+lift_env=$(env | grep -E '^(OOT_LIFT_FAST|A64_[A-Z0-9_]+)=' | LC_ALL=C sort | tr '\n' ' ' || true)
+lift_mark="$mark $( (sha256sum nx2/lift.py nx2/oot_patches.py nx2/split_hot.py ps5/profiles/hot_funcs_longshot_v3.txt \
+    nx2/fastfp.py nx2/fastvec.py nx2/vecfp.py nx2/fpxkeep.py nx2/cmpflags.py nx2/guest_locals.py nx2/lift_fast.py \
+    nx2/ran_funcs.txt; printf '%s\n' "$lift_env") | sha256sum | cut -c1-16)"
 if [[ -f work/lift/sa/gen/a64_table.c && -f work/lift/sa/image/image.bin && $(cat work/lift/.done 2> /dev/null) == "$lift_mark" ]]; then
     note "done already, from this file"
 else
@@ -141,6 +148,9 @@ else
     mkdir -p "$root/work/lift/image"
     OOT_WORK="$root/work/lift" A64_HOT_FUNCS="$root/ps5/profiles/hot_funcs_longshot_v3.txt" A64_HOT_CHUNK=1 \
         run game-lift "$python" -I -u -X utf8 nx2/lift.py --standalone --write --exefs "$root/work/game/exefs" --work "$root/work/lift"
+    if [[ -n ${OOT_LIFT_FAST:-} && ${OOT_LIFT_FAST,,} != @(0|false|off|no) ]]; then   # (LF1: every patch made again, nx2/lift_guard.py)
+        "$python" -I nx2/lift_guard.py "$logs/game-lift.log" || die "the lift with OOT_LIFT_FAST lost a game patch (above): build with OOT_LIFT_FAST=0"
+    fi
     run game-split-hot "$python" -I nx2/split_hot.py work/lift/sa/gen
     run game-patches "$python" -s -E nx2/oot_patches.py work/lift/sa/gen
     printf '%s\n' "$lift_mark" > work/lift/.done
@@ -234,4 +244,19 @@ On the console, with its homebrew environment running and an FTP server on:
 The first start translates every shader into the title's cache/ folder (several hours, once); the title closes when
 that is done: start it again to play. longshot_env.txt and longshot_options.ini in the folder are the settings.
 eboot.bin, image.bin, longshot_shaders.bin and prompts/ are made from your game: keep them to yourself.
+EOF
+# (3.0.0) the first starts after shader preparation, set apart so it is seen
+cat << 'EOF'
+
+################################################################################################################
+#  Warning
+#  The first start or two after shader preparation can show a black title screen. Right after the cache is built,
+#  the console reads it for the first time, and the game's title screen can finish loading before its background has loaded.
+#  If it sits for a while with nothing appearing, press a button and the title menu should come up. If that doesn't help:
+#  Close the title and start it again (it can take two or three tries). Once the cache has been read, the title
+#  screen comes up normally and it doesn't happen again on later starts. Nothing needs to be deleted or rebuilt.
+#  Loading a save on these first starts can also be slower than usual while the game finishes reading its shaders.
+#  It's back to normal after that.
+################################################################################################################
+
 EOF

@@ -427,6 +427,62 @@ static void fs_dump(const char *guest, const char *host) {
     ReleaseSRWLockExclusive(&lock);
     hos_log("fs: dumped %s (%llu bytes) to fsdump/%s%s", guest, total, name, dst == INVALID_HANDLE_VALUE ? ": FAILED" : "");
 }
+/* (2026-12-02, DF_STANDIN: ported from LongshotMain game/oot_damaged_files.c)
+   Incomplete 23.3 GB OoT dumps (~25,020,741,061 bytes vs 23.8 GB) hold three .bntx.zs textures whose start is
+   zeros instead of a zstd frame. OoT fails any 3D model referencing them (e.g. invisible Fairy Fountain grotto
+   floor/walls) and retries the 10.8 MiB Hyrule Field preload model ~15x/sec. On read open of those three paths,
+   if the file does not start with a valid zstd magic header, transparently read a matching intact texture from
+   the same Tex/ folder instead (writes nothing; healthy 23.8 GB dumps and mods/overlays are untouched).
+   HOS_DAMAGED_STANDIN=0 disables the substitution. */
+static int fs_starts_as_zstd(const char *path) {
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    unsigned char b[4] = {0, 0, 0, 0};
+    DWORD got = 0;
+    const BOOL ok = ReadFile(h, b, sizeof b, &got, NULL);
+    CloseHandle(h);
+    if (!ok) return -1;
+    return got == 4 && ((b[0] == 0x28 && b[1] == 0xb5 && b[2] == 0x2f && b[3] == 0xfd) ||
+                        ((b[0] & 0xf0) == 0x50 && b[1] == 0x2a && b[2] == 0x4d && b[3] == 0x18));
+}
+static int hos_stand_in_damaged(const char *guest, char *path, size_t cap) {
+    static const struct { const char *damaged, *stand_in; } stand_ins[] = {
+        {"Tex/CmnTex_Map_Soil_FairyFountain_Floor_D_Nrm.bntx.zs", "Tex/CmnTex_Map_Sand_FairyFountain_Sand_A_Nrm.bntx.zs"},
+        {"Tex/Rock_WaterTemple_Gate_M_01_Nrm.bntx.zs", "Tex/Rock_WaterTemple_Gate_P_01_Nrm.bntx.zs"},
+        {"Tex/RBake_Scene_GanonStage_G_2_1_d0_t0.bntx.zs", "Tex/RBake_Scene_GanonStage_G_2_2_d0_t0.bntx.zs"},
+    };
+    static int disabled = -1;
+    if (disabled < 0) {
+        const char *e = getenv("HOS_DAMAGED_STANDIN");
+        disabled = (e && !atoi(e)) ? 1 : 0;
+    }
+    if (disabled) return 0;
+    static int said[sizeof stand_ins / sizeof *stand_ins];
+    const char *rel = strstr(guest, ":/");
+    if (!rel) return 0;
+    for (rel += 2; *rel == '/'; rel++) {}
+    if (strncmp(rel, "Tex/", 4)) return 0;
+    for (size_t i = 0; i < sizeof stand_ins / sizeof *stand_ins; i++) {
+        if (strcmp(rel, stand_ins[i].damaged)) continue;
+        if (fs_starts_as_zstd(path) != 0) return 0;
+        const char *stand_in = stand_ins[i].stand_in + 4;
+        char alt[HOS_FS_PATH], alt_guest[HOS_FS_PATH];
+        if ((size_t)snprintf(alt_guest, sizeof alt_guest, "%.*s%s", (int)(rel - guest), guest, stand_ins[i].stand_in) >= sizeof alt_guest ||
+            !host_path(alt_guest, alt, sizeof alt, NULL) ||
+            strlen(alt) >= cap || fs_starts_as_zstd(alt) != 1) {
+            if (!__atomic_fetch_add(&said[i], 1, __ATOMIC_RELAXED))
+                hos_log("fs: %s is damaged in this copy of the game (zeros where its data starts) and its stand-in %s "
+                        "is missing or damaged too: the game goes without it (incomplete 23.3 GB dump)", guest, stand_in);
+            return 0;
+        }
+        if (!__atomic_fetch_add(&said[i], 1, __ATOMIC_RELAXED))
+            hos_log("fs: %s is damaged in this copy of the game (zeros where its data starts): %s, a similar "
+                    "texture, is read in its place (incomplete 23.3 GB dump; HOS_DAMAGED_STANDIN=0: off)", guest, stand_in);
+        memcpy(path, alt, strlen(alt) + 1);
+        return 1;
+    }
+    return 0;
+}
 /* OpenFile(FileHandle*, char const* path, int mode): mode bit 0 read, bit 1 write, bit 2 append */
 HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
     char path[HOS_FS_PATH];
@@ -484,6 +540,7 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
             }
         }
     }
+    if (!want_write) hos_stand_in_damaged(g, path, sizeof path);
     HANDLE h = CreateFileA(path, GENERIC_READ | (want_write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (away) hos_vcore_back();

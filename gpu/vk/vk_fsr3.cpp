@@ -891,7 +891,7 @@ const TemporalEngine* fsr3_engine() { return &kChainEngine; }
 bool fsr3_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in, VkImageView in_view, Texture* out,
                   VkImageView out_view, uint32_t out_level) {
     const bool upscaling = fsr3_wanted();
-    if (!upscaling && !fsr3_inputs::wanted()) return false;
+    if (!upscaling && (!fsr3_inputs::wanted() || fsr3_inputs::share_with_temporal())) return false;
     if (!in || !in_view || !out || !out_view) return false;
     if (!fsr3_inputs::colour_pair(in->format, out->format)) return false;
     // (another network of the upscale's shape, as temporal_upscale takes them: only the scene into the picture. The gameplay

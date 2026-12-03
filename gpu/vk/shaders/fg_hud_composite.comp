@@ -1,0 +1,239 @@
+#version 450
+// Frame generation (vk_framegen.cpp fsr3fi_frames): this frame's HUD over a frame AMD FSR 3.1 made (#1565). FSR 3.1 made it
+// from the pictures before the HUD alone (its present given as the HUD-less colour: it lays nothing over it), so it is the
+// scene, moved. Where the HUD's see-through amount is known (shaders/fg_hud_layer.comp: B, the HUD's own colour, and T), the
+// HUD goes over the made frame's own scene, B + T * scene, as the game drew it over its picture: its glows, shadows and faint
+// icons show the made frame's background, not a halo of the real frame's. Where T is unknown, the frame as presented, as
+// before. In the picture's encoding: the frame is the picture sRGB-encoded (pq: the native HDR picture, encoded already).
+// (tests/test_fsr3fi_hud_layer.py compiles hud_over as C++, and makes fg_hud_composite_comp_spv.h: --write)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform image2D made;   // a made frame (the set's copy of it), written over in place
+layout(binding = 1) uniform sampler2D shown;       // the game's frame as presented (fg_copy's crop, RGBA8)
+layout(binding = 2) uniform sampler2D layer;       // fg_hud_layer.comp's B and T, the same crop
+layout(binding = 3) uniform sampler2D scene_cur;   // (HC1: the new frame's own scene, the picture before its HUD, as the frame is)
+// (2026-11-28, HB1) The HUD's pieces that move between the two game frames (fg_hud_track.comp: the speech bubbles over the
+// people in the world): each drawn at the made frame's time between its places, as a whole, its text whole
+layout(binding = 4, r32ui) uniform readonly uimage2D cells;   // an 8 px cell's piece: its slot + 1, 0 none
+layout(binding = 5, r32ui) uniform readonly uimage2D tab;     // row 3: [0] the moving slots' count, then slot and move
+// (2026-11-30, FS2) the frame before's presented picture and its scene, for a fade's see-through amount at the made frame's time
+layout(binding = 6) uniform sampler2D shown_prev;
+layout(binding = 7) uniform sampler2D scene_prev;
+layout(push_constant) uniform P { ivec2 size; int pq; float t; int fl; } pc;
+// (2026-12-01, FL1) fg_fade_fit.comp's models (R32UI, floats as bits): 0-3 this frame's presented = T * scene + W (T, W, the share of
+// samples that fit, samples), 4-7 the frame before's; 15 the mark 0xFADE0001
+layout(binding = 8, r32ui) uniform readonly uimage2D fpar;
+float fpf(int i) { return uintBitsToFloat(imageLoad(fpar, ivec2(i, 0)).r); }
+
+float srgb1(float v) {
+    v = clamp(v, 0.0, 1.0);
+    return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+}
+vec3 srgb(vec3 v) { return vec3(srgb1(v.r), srgb1(v.g), srgb1(v.b)); }
+float linear1(float v) { return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4); }
+vec3 linear(vec3 v) { return vec3(linear1(v.r), linear1(v.g), linear1(v.b)); }
+
+// A made pixel with the HUD over it: made, FSR 3.1's (the scene, moved); shown, the presented frame's; l, B and T
+vec3 hud_over(vec3 made, vec3 shown, vec4 l, bool pq) {
+    if (l.a < 0.0) return shown;   // (unknown: the presented pixel whole, as before)
+    if (pq) return clamp(l.rgb + l.a * made, 0.0, 1.0);
+    return srgb(l.rgb + l.a * linear(made));
+}
+
+// Unpack RGBA8 UNORM SDR hud.layer written by fg_hud_layer.comp (-DFG_HUD_LAYER_RGBA8).
+vec4 unpack_layer(vec4 p) {
+    if (p.a < 0.5 / 255.0) return vec4(0.0, 0.0, 0.0, -1.0);
+    return vec4(p.rgb * p.rgb, (p.a * 255.0 - 1.0) / 254.0);
+}
+
+// (2026-11-28, HC1, the renderer's own frame generation) The HUD over a made frame from this frame's presented pixel and its
+// see-through amount alone: presented = B + T * scene, so B + T * made = presented + T * (made - scene). The HUD's own
+// colour is then the new frame's as it is (a title fading out, a text box opening: B as learned was the earlier frames',
+// and letters broke up while it went on), and only T is the fit's. T is kept no higher than its 3x3 neighbours' median +
+// 0.1: a lone pixel whose fit let much more of the scene through than the ones around it (a white cucco behind the
+// conversation box showed through as white specks); thin strokes, whose T is lower, keep theirs
+float tof(ivec2 q, float own) {
+    vec4 n = texelFetch(layer, clamp(q, ivec2(0), pc.size - 1), 0);
+    if (n == vec4(0.0, 0.0, 0.0, 1.0)) return 1.0;
+#ifdef FG_HUD_LAYER_RGBA8
+    n = unpack_layer(n);
+#endif
+    return n.a < 0.0 ? own : n.a;
+}
+// (FS6b) a darkening's T at q, now and the frame before: presented = T * scene there, evenly in linear light; (-1, -1) none
+vec2 fade_at(ivec2 q) {
+    const vec3 w = vec3(0.2126, 0.7152, 0.0722);
+    const vec3 sl = linear(texelFetch(shown, q, 0).rgb), cl = linear(texelFetch(scene_cur, q, 0).rgb);
+    const float ls = dot(sl, w), lc = dot(cl, w);
+    if (lc <= 0.02) return vec2(-1.0);
+    const float Tc = clamp(ls / lc, 0.0, 1.0);
+    if (Tc >= 0.995 || any(greaterThan(abs(sl - Tc * cl), vec3(0.03 + 0.06 * Tc)))) return vec2(-1.0);
+    const float lp = dot(linear(texelFetch(shown_prev, q, 0).rgb), w), lq = dot(linear(texelFetch(scene_prev, q, 0).rgb), w);
+    return vec2(Tc, lq > 0.02 ? clamp(lp / lq, 0.0, 1.0) : Tc);
+}
+// (FS6b) a whitening's: presented = T * scene + (1 - T)
+vec2 fade_white_at(ivec2 q) {
+    const vec3 w = vec3(0.2126, 0.7152, 0.0722);
+    const vec3 sl = linear(texelFetch(shown, q, 0).rgb), cl = linear(texelFetch(scene_cur, q, 0).rgb);
+    const float ls = dot(sl, w), lc = dot(cl, w);
+    if (lc >= 0.98) return vec2(-1.0);
+    const float Tc = clamp((1.0 - ls) / (1.0 - lc), 0.0, 1.0);
+    if (Tc >= 0.995 || any(greaterThan(abs(sl - (Tc * cl + (1.0 - Tc))), vec3(0.03 + 0.06 * Tc)))) return vec2(-1.0);
+    const float lp = dot(linear(texelFetch(shown_prev, q, 0).rgb), w), lq = dot(linear(texelFetch(scene_prev, q, 0).rgb), w);
+    return vec2(Tc, lq < 0.98 ? clamp((1.0 - lp) / (1.0 - lq), 0.0, 1.0) : Tc);
+}
+// (2026-11-30, FS7: the transitions' specks. 22.log's screenshots: under a fade, light dots along every edge against the sky
+// (the rock, the windmill, the trees): made-scene pixels the synth carried across an edge, outliers brighter than anything
+// near them in either real frame, which the fade's T then laid over a dark picture. The made scene's pixel, inside a fade,
+// is kept within the colours of its 3x3 neighbourhood in this frame's scene and the frame before's (linear light))
+vec3 fade_clamp(ivec2 q, vec3 ml) {
+    vec3 lo = vec3(1.0), hi = vec3(0.0);
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            const ivec2 r = clamp(q + ivec2(x, y), ivec2(0), pc.size - 1);
+            const vec3 a = linear(texelFetch(scene_cur, r, 0).rgb), b = linear(texelFetch(scene_prev, r, 0).rgb);
+            lo = min(lo, min(a, b)), hi = max(hi, max(a, b));
+        }
+    return clamp(ml, lo, hi);
+}
+void main() {
+    const ivec2 x = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(x, pc.size))) return;
+    // (2026-12-03, FX1, RX_VK_FG_FX=1) a pixel an additive effect lit in this frame or the one before (the HUD-less pictures'
+    // alpha 0: fx_mask.comp via fg_hudless.comp) is the new frame's own scene, as the HUD is the new frame's: a dead Poe's soul,
+    // Navi's glow, a flame shown whole at 30 instead of FSR 3.1's two half copies. Off: every alpha is 1 and nothing changes
+    if (texelFetch(scene_cur, x, 0).a < 0.5 || texelFetch(scene_prev, x, 0).a < 0.5)
+        imageStore(made, x, vec4(texelFetch(scene_cur, x, 0).rgb, 1.0));
+    // (2026-12-03, FL2) pc.fl > 0 enables FL1; pc.fl >= 2 or < 0 (FSR 3.1 FI) disables the legacy unmoved 3x3 fade_clamp
+    // (FS7), which smeared/double-exposed moving scenes during area-entry fades. Evaluate FL1 before HB1 so bright scene
+    // islands split by a dark doorway under a fullscreen fade are never hijacked as "moving HUD pieces".
+    const bool fl_on = pc.fl > 0;
+    const bool no_clamp = pc.fl >= 2 || pc.fl < 0;
+    if (fl_on && pc.pq == 0 && imageLoad(fpar, ivec2(15, 0)).r == 0xFADE0001u) {
+        const float Tc = fpf(0), Wc = fpf(1), sc_ = fpf(2), Tp0 = fpf(4), Wp0 = fpf(5), sp_ = fpf(6);
+        const bool okc = sc_ >= 0.6 && Tc == Tc && Wc == Wc, okp = sp_ >= 0.6 && Tp0 == Tp0 && Wp0 == Wp0;
+        const bool fade = okc && (Tc < 0.97 || Wc > 0.02 || (okp && (Tp0 < 0.97 || Wp0 > 0.02)));
+        if (fade) {
+            const float Tp = okp ? Tp0 : Tc, Wp = okp ? Wp0 : Wc;
+            const vec3 sl = linear(texelFetch(shown, x, 0).rgb), cl = linear(texelFetch(scene_cur, x, 0).rgb);
+            const vec3 pred = Tc * cl + Wc;
+            if (all(lessThanEqual(abs(sl - pred), vec3(0.02) + 0.06 * pred))) {
+                const vec3 raw_ml = linear(imageLoad(made, x).rgb);
+                const vec3 ml = no_clamp ? raw_ml : fade_clamp(x, raw_ml);   // (FL2 / FS7)
+                imageStore(made, x, vec4(srgb(clamp(mix(Tp, Tc, pc.t) * ml + mix(Wp, Wc, pc.t), 0.0, 1.0)), 1.0));
+                return;
+            }
+        }
+    }
+    // (HB1) the pixel of the new frame whose HUD goes here: a moving piece's, from where it is now (1 - t of its move on),
+    // or none where a moving piece was and has gone on from; else the pixel's own
+    ivec2 g = x;
+    const int moving = int(min(imageLoad(tab, ivec2(0, 3)).r, 16u));
+    if (moving > 0) {
+        bool hit = false;
+        for (int i = 0; i < moving && !hit; i++) {
+            const uint s = imageLoad(tab, ivec2(1 + 2 * i, 3)).r, e = imageLoad(tab, ivec2(2 + 2 * i, 3)).r;
+            const ivec2 d = ivec2(int(e & 0xffffu) - 1024, int(e >> 16) - 1024);
+            const ivec2 y = x + ivec2(round((1.0 - pc.t) * vec2(d)));
+            if (any(lessThan(y, ivec2(0))) || any(greaterThanEqual(y, pc.size))) continue;
+            if (imageLoad(cells, y / 8).r != s + 1u || texelFetch(layer, y, 0) == vec4(0.0, 0.0, 0.0, 1.0)) continue;
+            g = y, hit = true;
+        }
+        if (!hit) {
+            const uint own = imageLoad(cells, x / 8).r;
+            for (int i = 0; i < moving; i++)
+                if (own != 0u && imageLoad(tab, ivec2(1 + 2 * i, 3)).r + 1u == own) return;   // (gone on: the made scene)
+        }
+    }
+    vec4 l = texelFetch(layer, g, 0);
+    if (l == vec4(0.0, 0.0, 0.0, 1.0)) return;   // (no HUD: the made pixel, untouched)
+#ifdef FG_HUD_LAYER_RGBA8
+    l = unpack_layer(l);
+#endif
+    const vec3 s = texelFetch(shown, g, 0).rgb;
+    // (2026-11-30, FS6: the transitions and the ocarina's scenes stepping at 30. Fade dumps (manualdump 003/004/007, 19.log): the
+    // presented picture is the HUD-less scene darkened evenly (T 0.13 -> 0.27 a frame, every pixel's colour T * scene's to 1/255),
+    // but the layer's fit marked every pixel unknown, so each made frame was the new frame as presented: the fade, and everything
+    // moving under it, at 30. Where the layer is unknown and the presented pixel is the scene's darkened (or whitened) evenly in
+    // linear light, T is taken from the two pictures themselves, this frame's and the frame before's, blended at t over the made
+    // scene, as FS2 does for a known black layer)
+    if (l.a < 0.0) {
+        // (2026-11-30, FS6b: 20.log's video, the tunnel's fade: the sky in the made frames came out in blotches, pixels that fit
+        // the fade's model (the made scene darkened) next to pixels that did not (the presented pixel), a patchwork. Now the fade's
+        // T and T before are taken over the neighbourhood (16 points on a 40 px ring and the pixel, those that fit), and a pixel
+        // that does not fit itself, inside a fade, is the presented pixel brought to the made frame's brightness, not left at the
+        // new frame's)
+        // (2026-11-30, FS6c: off. The night ocarina's cream "Practice/Reset audio input" buttons came out with white dotted strips
+        // under them in the made frames: a new HUD piece fading in over a dark scene fits FS6's whitening (presented = T * scene +
+        // 1 - T) at the pixel and on its ring, with the frame before (no button yet) as T 1, and the made scene came through. Only
+        // at night: by day the cream over a bright scene does not fit. Real fades are now the confidence gate's (fg_gate.comp CG3:
+        // the frame before as presented): the unknown layer is the presented pixel whole again. -DFG_FS6_FADES: as before)
+#ifdef FG_FS6_FADES
+        if (pc.pq == 0 && g == x) {
+#else
+        if (false) {
+#endif
+            const vec3 ml = fade_clamp(x, linear(imageLoad(made, x).rgb));
+            float sc = 0.0, sp = 0.0, n = 0.0, scw = 0.0, spw = 0.0, nw = 0.0;
+            bool own = false, own_w = false;
+            float oc = 1.0, op = 1.0, ocw = 1.0, opw = 1.0;
+            for (int i = 0; i <= 16; i++) {
+                const ivec2 q = i == 0 ? x : clamp(x + ivec2(round(40.0 * vec2(cos(float(i) * 0.3927), sin(float(i) * 0.3927)))), ivec2(0), pc.size - 1);
+                vec2 r = fade_at(q);   // (x: T now, y: T before; < 0 none) for a darkening
+                vec2 rw = fade_white_at(q);
+                if (r.x >= 0.0) { sc += r.x; sp += r.y; n += 1.0; if (i == 0) { own = true; oc = r.x; op = r.y; } }
+                if (rw.x >= 0.0) { scw += rw.x; spw += rw.y; nw += 1.0; if (i == 0) { own_w = true; ocw = rw.x; opw = rw.y; } }
+            }
+            if (n >= 6.0 && n >= nw) {   // (a darkening here)
+                const float Tc = own ? oc : sc / n, Tp = own ? op : sp / n, Tm = mix(Tp, Tc, pc.t);
+                if (own) imageStore(made, x, vec4(srgb(Tm * ml), 1.0));
+                else imageStore(made, x, vec4(srgb(linear(s) * (Tm / max(Tc, 0.002))), 1.0));
+                return;
+            }
+            if (nw >= 6.0) {   // (a whitening here)
+                const float Tc = own_w ? ocw : scw / nw, Tp = own_w ? opw : spw / nw, Tm = mix(Tp, Tc, pc.t);
+                if (own_w) imageStore(made, x, vec4(srgb(Tm * ml + (1.0 - Tm)), 1.0));
+                else imageStore(made, x, vec4(srgb(1.0 - (1.0 - linear(s)) * ((1.0 - Tm) > 0.0 ? (1.0 - Tm) / max(1.0 - Tc, 0.002) : 1.0)), 1.0));
+                return;
+            }
+        }
+        imageStore(made, x, vec4(s, 1.0));   // (unknown: the presented pixel whole)
+        return;
+    }
+    // (2026-11-30, FS1: a fade to black. The game keeps drawing the scene under its black, so all of it is "HUD" there, and the
+    // fit's small T let the made scene's bright parts through: specks on the black where a bright archway was (the Market
+    // tunnel's transition). A pixel shown black under a black layer stays black)
+    if (max(s.r, max(s.g, s.b)) <= 2.0 / 255.0 && max(l.r, max(l.g, l.b)) <= 2.0 / 255.0) { imageStore(made, x, vec4(s, 1.0)); return; }
+    float v[9];
+    int k = 0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) v[k++] = tof(g + ivec2(x, y), l.a);
+    for (int i = 0; i < 5; i++)   // (the median: the 5th smallest)
+        for (int j = i + 1; j < 9; j++)
+            if (v[j] < v[i]) { const float w = v[i]; v[i] = v[j]; v[j] = w; }
+    const float T = clamp(min(l.a, v[4] + 0.1), 0.0, 1.0);
+    const vec3 m = imageLoad(made, x).rgb, sc = texelFetch(scene_cur, g, 0).rgb;
+    // (2026-11-30, FS2: a fade. The game darkens its picture by a black layer drawn after the upscale, as it draws its HUD, and
+    // HC1 laid the new frame's T over the made scene: the made frame came out at the new frame's brightness, so a fade stepped
+    // at 30 while the scene moved at 60 (the user's song and tunnel videos: brightness in equal pairs, the frame-to-frame change
+    // big, small, big). Where the layer is a darkening alone (its colour black, T under 1) and stays put (not a piece HB1
+    // moves), T at the made frame's time is the frame before's (its presented over its scene, by luminance) and this frame's,
+    // blended by t, laid over the made scene. A still HUD shadow keeps its T: the same as HC1 there)
+    if (pc.pq == 0 && g == x && max(l.r, max(l.g, l.b)) <= 2.0 / 255.0 && T < 0.995) {
+        const vec3 w = vec3(0.2126, 0.7152, 0.0722);
+        const float lp = dot(linear(texelFetch(shown_prev, x, 0).rgb), w), lq = dot(linear(texelFetch(scene_prev, x, 0).rgb), w);
+        const float Tp = lq > 0.02 ? clamp(lp / lq, 0.0, 1.0) : T;
+        const vec3 raw_ml = linear(m);
+        imageStore(made, x, vec4(srgb(mix(Tp, T, pc.t) * (no_clamp ? raw_ml : fade_clamp(x, raw_ml))), 1.0));   // (FL2 / FS7)
+        return;
+    }
+    vec3 o;
+    if (pc.pq != 0) o = clamp(s + T * (m - sc), 0.0, 1.0);
+    // (2026-11-30, FS7b: the user's two videos after FS7, the stairs' fade and the Song of Time: every made frame had white
+    // outlines and dots along edges, 250 where both real frames had 130-150. The song's light and the fade are a known layer
+    // that is not black, so neither FS2 nor FS6's branch took them: here presented + T * (made - scene) added the made scene's
+    // pixels the synth carried across an edge (sky over a dark rock: made far brighter than scene) at T near 1. The made scene
+    // is kept within its 3x3 neighbourhood's colours in both real frames' scenes, as FS7 does in the fades; outside the HUD and
+    // transitions no pixel comes here)
+    else o = srgb(max(linear(s) + T * ((g == x && !no_clamp) ? fade_clamp(x, linear(m)) : linear(m)) - T * linear(sc), 0.0));
+    imageStore(made, x, vec4(o, 1.0));
+}

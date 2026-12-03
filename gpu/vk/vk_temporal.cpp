@@ -64,6 +64,8 @@
 #include "vk_draw.h"
 #include "fsr3_math.h"   // (longshot: FSR 3.1's depth constants from the projection)
 #include "vk_fsr3.h"   // (fsr3_wanted: AMD FSR 3.1 upscales with inputs of its own; fsr3_engine: on this chain)
+#include "vk_fsr3_inputs.h"   // (GM2: take_motion, this chain's motion for frame interpolation)
+#include "vk_fsr3fi.h"        // (frames_wanted: FSR 3.1's frame interpolation is asked for)
 #include "vk_fsr4.h"
 #include "vk_xess.h"
 #include "xess_rules.h"
@@ -80,11 +82,26 @@
 #define HAVE_UP_SHARPEN 1
 #endif
 #include "shaders/dlss_prep_comp_spv.h"
+#include "shaders/lens_mask_comp_spv.h"
+#if __has_include("shaders/fx_mask_comp_spv.h")   // (2026-12-03, FX1: made from shaders/fx_mask.comp by glslangValidator -V)
+#include "shaders/fx_mask_comp_spv.h"
+#define HAVE_FX_MASK 1
+#endif
+#if __has_include("shaders/mblur_comp_spv.h")   // (2026-12-03, MB1: made from shaders/mblur.comp by glslangValidator -V)
+#include "shaders/mblur_comp_spv.h"
+#define HAVE_MBLUR 1
+#endif
+#ifdef __PROSPERO__
+extern "C" uint64_t hos_ps5_direct_room(void);   // (MB1's memory guard: host/ps5/win32_ps5.c, the title's free direct memory)
+#endif
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
 
 namespace ur = upscaler_rows;
+bool framegen_on();           // (MB1: vk_framegen.cpp, read only: frame generation makes frames, so no blur by default)
+uint64_t ps5_tex_reserve();   // (MB1's memory guard: vk_texture.cpp, what is kept free for the game)
+uint64_t ps5_evict_band();    // (vk_texture.cpp: the band over it)
 
 namespace {
 int env_switch(const char* name) {   // (-1: unset)
@@ -129,6 +146,9 @@ int temporal_mode() {
 bool temporal_wanted() { return temporal_mode() != ur::GAME; }
 bool temporal_off() { return opts.dlss == ur::OFF && temporal_mode() == ur::GAME; }
 bool temporal_full_scale() { return ur::full_scale(temporal_mode()); }
+void samplers_changed();   // (vk_bank.cpp)
+static std::atomic<int> temporal_share{0};
+int temporal_render_share() { return temporal_share.load(std::memory_order_acquire); }
 
 namespace {
 
@@ -169,6 +189,13 @@ struct State {
     bool dlaa_waiting = false;
     uint64_t dlaa_wait_frame = 0;
     Image color, depth, motion, output;
+    // (2026-12-03, LENS_FG1) Lazy before/after snapshots of OoT's Lens of Truth eye pass (0xd547af983903a518).
+    Image lens_before, lens_after;
+    VkDescriptorSetLayout lens_set = VK_NULL_HANDLE;
+    VkPipelineLayout lens_layout = VK_NULL_HANDLE;
+    VkPipeline lens_pipe = VK_NULL_HANDLE;
+    bool lens_pipe_tried = false, lens_told = false;
+    uint64_t lens_before_frame = 0, lens_after_frame = 0;
     VkDescriptorSetLayout prep_set = VK_NULL_HANDLE, out_set = VK_NULL_HANDLE;
     VkPipelineLayout prep_layout = VK_NULL_HANDLE, out_layout = VK_NULL_HANDLE;
     VkPipeline prep = VK_NULL_HANDLE, out = VK_NULL_HANDLE;
@@ -185,6 +212,30 @@ struct State {
     VkPipelineLayout out_sharp_layout = VK_NULL_HANDLE;
     VkPipeline out_sharp = VK_NULL_HANDLE;
     bool out_sharp_tried = false;
+    // (2026-12-03, MB1) motion blur: its pipeline (tried once), its picture (the engine's size, RGBA16F) and when it was used
+    VkDescriptorSetLayout mblur_set = VK_NULL_HANDLE;
+    VkPipelineLayout mblur_layout = VK_NULL_HANDLE;
+    VkPipeline mblur = VK_NULL_HANDLE;
+    bool mblur_tried = false;
+    Image blur;
+    uint64_t blur_used = 0, blur_retry_at = 0;
+    // (2026-12-03, FX1) the frame's additive effects: the scene before the first of them and at the upscale, the mask, its pipeline
+    Image fx_before, fx_after, fx_mask;
+    VkDescriptorSetLayout fx_set = VK_NULL_HANDLE;
+    VkPipelineLayout fx_layout = VK_NULL_HANDLE;
+    VkPipeline fx_pipe = VK_NULL_HANDLE;
+    bool fx_tried = false, fx_told = false;
+    uint64_t fx_before_frame = 0, fx_mask_frame = 0, fx_retry_at = 0, fx_gpu = 0;
+    Texture* fx_tex = nullptr;
+    VkImage fx_image = VK_NULL_HANDLE;
+    uint32_t fx_level = 0, fx_layer = 0;
+    // (FX1b) the mask's pixel count (GPU: cleared, counted, the mask dropped past the share), and the draw that began the run
+    VkBuffer fx_cnt = VK_NULL_HANDLE;
+    VmaAllocation fx_cnt_mem = nullptr;
+    void* fx_cnt_map = nullptr;
+    uint64_t fx_log_at = 0, fx_frame_seen = 0, fx_mask_ok = 0;
+    int fx_runs = 0;
+    VkCommandBuffer fx_cmd = VK_NULL_HANDLE;   // (FX1c: the open run's)
     VkDescriptorSetLayout stretch_rgba_set = VK_NULL_HANDLE;
     VkPipelineLayout stretch_rgba_layout = VK_NULL_HANDLE;
     VkPipeline stretch_rgba = VK_NULL_HANDLE;
@@ -198,6 +249,7 @@ struct State {
     std::atomic<uint64_t> last_frame{0};   // (the frame an engine last drew: read on the game's thread too)
     float last_jitter[2]{};   // (its camera's jitter: the frame before's, for the next one)
     float last_vp[16]{};      // (its camera's view-projection: the frame before's)
+    float last_proj[16]{};    // (2026-12-03, CAM_CUT1: the frame before's unjittered projection, for cut/FOV detection)
     TemporalJitter jitter;    // (one completed scene size, sequence and frame)
     std::unordered_map<VkImage, VkImageView> depth_views;
     uint64_t depth_views_gen = 0;
@@ -210,6 +262,7 @@ struct State {
     struct Skin {
         SkinnedDraw k;
         uint64_t key = 0;
+        uint64_t frame = 0;   // (ACT2: texture_frame_no when noted, for same-frame multi-pass dedup)
         uint32_t nbones = 0;
         // (its pose as the draw saw it, read at the draw with ub_read: at this byte of pose_bytes, the origin (12 bytes, then
         // 4 of padding), then the nbones bones. kNoPose: not read, and the pose is copied from the game's memory at the upscale
@@ -221,15 +274,91 @@ struct State {
     // (the poses of skins read at their draws, one after another: one buffer kept from frame to frame, its room reused, in
     // place of an allocation of up to 13 KB a draw. Emptied when the first of a frame's skins is noted)
     std::vector<uint8_t> pose_bytes;
+    std::vector<uint8_t> prev_pose_bytes;   // (ACT5: last frame's pose bytes swapped in at actor_motion end, for still-actor skip)
     std::chrono::steady_clock::time_point poses_time{};   // (when poses (the frame before's, for the next) were taken)
     struct Pose {
         uint32_t at = 0, nbones = 0;   // (bytes into its buffer: the origin, then the bones from at + 16)
+        uint32_t pose_off = Skin::kNoPose;   // (ACT5: byte offset in prev_pose_bytes when placed)
         uint64_t frame = 0;
         bool placed = false;           // (read at the draw: its place is known here, and the next frame pairs by place)
         float place[3]{};              // (dlss_actor::place_of)
     };
-    std::unordered_map<uint64_t, Pose> poses;
-    std::unordered_map<uint64_t, uint32_t> model_bones;   // (by model: the bones its vertices use, 0 when unreadable)
+    std::unordered_map<uint64_t, Pose> poses, prev_poses;   // (ACT5: swapped each frame to keep bucket capacity)
+    // (ACT5: reusable per-frame scratch buffers + O(1) generation-stamped dedup & model-count tables; eliminates ~400 heap allocs
+    // and O(N^2) linear scans per frame in actor_motion / temporal_note_skinned_draw)
+    struct ActorCopies {
+        std::vector<dlss_actor::Placed> now, then;
+        std::vector<size_t> skin;
+        std::vector<uint64_t> key;
+    };
+    std::unordered_map<uint64_t, ActorCopies> scratch_models;
+    std::vector<dlss_actor::Push> scratch_draws;
+    std::vector<uint32_t> scratch_counts;
+    std::vector<VkBufferCopy> scratch_staged;
+    std::vector<float> scratch_places;
+    std::vector<uint64_t> scratch_pair_key;
+    std::vector<char> scratch_paired;
+    std::unordered_set<uint64_t> scratch_taken;
+    static constexpr uint32_t kFrameTab = 1024;   // (power of two, load <= 0.5 since skins.size() < 512)
+    uint32_t frame_tab_gen = 1;
+    uint32_t dedup_gen[kFrameTab]{};
+    uint64_t dedup_hash[kFrameTab]{};
+    uint16_t dedup_idx[kFrameTab]{};
+    uint32_t nth_gen[kFrameTab]{};
+    uint64_t nth_model[kFrameTab]{};
+    uint16_t nth_cnt[kFrameTab]{};
+    void reset_frame_tabs() {
+        if (++frame_tab_gen == 0) {
+            std::memset(dedup_gen, 0, sizeof dedup_gen);
+            std::memset(nth_gen, 0, sizeof nth_gen);
+            frame_tab_gen = 1;
+        }
+    }
+    // (2026-12-02, ACT6) 0-bone rigid draws (held rocks/pots/crates, doors, moving platforms), kept completely separate
+    // from s.skins (so 500-1500 static scenery draws never trigger s.skins's 512-entry overflow clear). Stationary
+    // scenery matches bit-for-bit in O(1) via rigid_prev_* and is skipped with 0 staging bytes and 0 GPU draws.
+    struct Rigid {
+        SkinnedDraw k;
+        uint64_t model = 0;
+        uint64_t pose_hash = 0;
+        uint64_t frame = 0;
+        uint8_t pose[64]{};   // (0..11: origin, 12..15: 0 pad, 16..63: 3x4 row-major transform)
+        float place[3]{};     // (origin + translation, for pair_by_place)
+        bool moving = false;  // (ACT6b: passed strict rigid motion match on this frame; gates multi-copy models to 2+ frames)
+    };
+    std::vector<Rigid> rigids, prev_rigids;
+    uint64_t prev_rigids_frame = 0;
+    std::unordered_map<uint64_t, ActorCopies> scratch_rigid_models;
+    std::vector<char> scratch_rigid_done, scratch_rigid_used;
+    static constexpr uint32_t kRigidTab = 8192;   // (power of two; load <= 0.5 even at 4,500 draws incl. skipped identity draws)
+    uint32_t rigid_dedup_gen_val = 1;
+    uint32_t rigid_dedup_entries = 0;
+    uint64_t rigid_tab_frame = 0;
+    uint32_t rigid_dedup_gen[kRigidTab]{};
+    uint64_t rigid_dedup_hash[kRigidTab]{};
+    uint16_t rigid_dedup_idx[kRigidTab]{};
+    uint32_t rigid_prev_gen_val = 1;
+    uint32_t rigid_prev_gen[kRigidTab]{};
+    uint64_t rigid_prev_hash[kRigidTab]{};
+    uint16_t rigid_prev_idx[kRigidTab]{};
+    void reset_rigid_tab() {
+        rigid_dedup_entries = 0;
+        if (++rigid_dedup_gen_val == 0) {
+            std::memset(rigid_dedup_gen, 0, sizeof rigid_dedup_gen);
+            rigid_dedup_gen_val = 1;
+        }
+    }
+    void reset_rigid_prev_tab() {
+        if (++rigid_prev_gen_val == 0) {
+            std::memset(rigid_prev_gen, 0, sizeof rigid_prev_gen);
+            rigid_prev_gen_val = 1;
+        }
+    }
+    struct ModelInfo {
+        uint32_t nbones = 0;
+        uint32_t extra_fmt = 0;   // (2026-12-02, ACT4: kTriple/kPair/kNormWeight inferred from padded RGBA8 weights)
+    };
+    std::unordered_map<uint64_t, ModelInfo> model_bones;   // (by model: bones used + weight-padding format bits)
     struct PoseBuffer {
         VkBuffer buffer = VK_NULL_HANDLE;
         VmaAllocation memory = nullptr;
@@ -247,7 +376,8 @@ struct State {
     int upload_at = 0;
     Upload pose_stages[6];      // (the poses read at the draws, staged for their copy into the pose buffer: a ring as the cameras')
     int pose_stage_at = 0;
-    uint64_t actor_draws = 0, actor_frames = 0, actor_skipped = 0;
+    uint64_t actor_draws = 0, actor_frames = 0, actor_skipped = 0, actor_still_skipped = 0;
+    uint64_t actor_rigid_draws = 0, actor_rigid_still = 0;
     // (since the last status line: the poses taken as their draws read them, and those copied from the game's memory at the
     // upscale instead (not read at the draw, or RX_VK_DLSS_ACTOR_LIVE=1))
     uint64_t poses_read = 0, poses_copied = 0;
@@ -365,6 +495,35 @@ bool make_image(VkCommandBuffer cmd, Image& im, VkFormat format, uint32_t w, uin
     return true;
 }
 
+/// (2026-12-03, LENS_FG1) Sampled + transfer-dst snapshot image (no STORAGE_BIT required, works for any color format).
+bool make_lens_image(VkCommandBuffer cmd, Image& im, VkFormat format, uint32_t w, uint32_t h) {
+    if (im.image && im.format == format && im.width == w && im.height == h) return true;
+    drop_image(im);
+    VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ic.imageType = VK_IMAGE_TYPE_2D, ic.format = format, ic.extent = {w, h, 1}, ic.mipLevels = 1, ic.arrayLayers = 1;
+    ic.samples = VK_SAMPLE_COUNT_1_BIT, ic.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ic.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!create_image(ic, im.image, im.memory)) return im = {}, false;
+    VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vc.image = im.image, vc.viewType = VK_IMAGE_VIEW_TYPE_2D, vc.format = format;
+    vc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(dev.device, &vc, nullptr, &im.view) != VK_SUCCESS) {
+        destroy_image(im.image, im.memory);
+        return im = {}, false;
+    }
+    im.format = format, im.width = w, im.height = h;
+    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b.srcStageMask = VK_PIPELINE_STAGE_2_NONE, b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = im.image, b.subresourceRange = vc.subresourceRange;
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.imageMemoryBarrierCount = 1, di.pImageMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &di);
+    return true;
+}
+
 /// One compute pipeline with push descriptors (spec: its specialization constants, or none); what it made is destroyed
 /// again when a step fails
 bool make_pipeline(const uint32_t* code, size_t size, const VkDescriptorType* types, uint32_t n, uint32_t push,
@@ -397,6 +556,17 @@ bool make_pipeline(const uint32_t* code, size_t size, const VkDescriptorType* ty
     const bool ok = extern_guarded_compute(VK_NULL_HANDLE, &ci, &pipe) == VK_SUCCESS;
     vkDestroyShaderModule(dev.device, m, nullptr);
     return ok || undo();
+}
+
+bool make_lens_pipeline() {
+    State& s = st();
+    if (s.lens_pipe) return true;
+    if (s.lens_pipe_tried) return false;
+    s.lens_pipe_tried = true;
+    if (!dev.push_descriptor || !vkCmdPushDescriptorSetKHR) return false;
+    const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    const VkDescriptorType types[4] = {S, S, I, I};
+    return make_pipeline(BUILTIN_SPV_ARGS(LENS_MASK_COMP_SPV), types, 4, 16, s.lens_set, s.lens_layout, s.lens_pipe);
 }
 
 /// (2026-11-23, after ProjectReLink 0.7.9.3) The upscaler's sharpening, on the 3D alone: shaders/up_sharpen.comp writes the
@@ -432,6 +602,114 @@ bool make_sharp_pipeline() {
                                  "glslangValidator): the plain pass");
     return false;
 #endif
+}
+
+/// (2026-12-03, MB1) Motion blur for a steady 30, the roadmap's Phase 4 (shaders/mblur.comp says how): the engine's picture
+/// smeared along the chain's own motion before the output pass writes it into the game's output, so before the HUD. Every
+/// frame shown is one the game drew. RX_VK_MBLUR=<0-100>: the shutter in percent of a frame (0 or unset: off; 50 is a film
+/// camera's 180 degrees). Off while frame generation makes frames (it would blur what FG interpolates; RX_VK_MBLUR_FG=1 blurs
+/// anyway). RX_VK_MBLUR_MAX (48): the longest smear in output pixels; RX_VK_MBLUR_SAMPLES (12, 2-32). Its 16 MB picture
+/// (1080p) is made only while 64 MB over the game's reserve and the eviction band is free (asked again 600 frames after a
+/// refusal) and let go 300 frames after the blur stops. Not on a reset or camera cut (no motion then). Best with
+/// HOS_PERF_30=1 (each frame shown for two vblanks)
+int mblur_pct() {
+    static const int v = [] {
+        const char* e = getenv("RX_VK_MBLUR");
+        return e && *e ? std::clamp(atoi(e), 0, 100) : 0;
+    }();
+    return v;
+}
+bool make_mblur_pipeline() {
+#ifdef HAVE_MBLUR
+    State& s = st();
+    if (s.mblur) return true;
+    if (s.mblur_tried) return false;
+    s.mblur_tried = true;
+    if (!dev.push_descriptor || !vkCmdPushDescriptorSetKHR) return false;
+    const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    const VkDescriptorType types[4] = {S, S, S, I};
+    const bool ok = make_pipeline(BUILTIN_SPV_ARGS(MBLUR_COMP_SPV), types, 4, 40, s.mblur_set, s.mblur_layout, s.mblur);
+    if (!ok) logf("vk: motion blur: its pipeline was not made: no blur (MB1)");
+    return ok;
+#else
+    static bool told;
+    if (!told) told = true, logf("vk: motion blur: shaders/mblur_comp_spv.h was not built in: no blur (MB1)");
+    return false;
+#endif
+}
+bool mblur_room() {
+#ifdef __PROSPERO__
+    return hos_ps5_direct_room() >= ps5_tex_reserve() + ps5_evict_band() + (64ull << 20);
+#else
+    return true;
+#endif
+}
+/// true: s.blur holds this frame's picture, blurred (the output pass reads it in place of s.output)
+bool mblur_apply(VkCommandBuffer cmd, const float projection[16], bool flipped, bool reset, bool motion, uint32_t rw,
+                 uint32_t rh) {
+    State& s = st();
+    const int pct = mblur_pct();
+    if (pct <= 0) return false;
+    static const bool with_fg = getenv("RX_VK_MBLUR_FG") && atoi(getenv("RX_VK_MBLUR_FG")) != 0;
+    static const float max_px = getenv("RX_VK_MBLUR_MAX") ? std::clamp((float)atof(getenv("RX_VK_MBLUR_MAX")), 1.0f, 256.0f) : 48.0f;
+    static const int samples = getenv("RX_VK_MBLUR_SAMPLES") ? std::clamp(atoi(getenv("RX_VK_MBLUR_SAMPLES")), 2, 32) : 12;
+    const uint64_t now = texture_frame_no();
+    if (!with_fg && framegen_on()) {
+        if (s.blur.image && now - s.blur_used > 300) {
+            drop_image(s.blur);
+            logf("vk: motion blur: frame generation makes frames: its picture let go (MB1; RX_VK_MBLUR_FG=1 blurs anyway)");
+        }
+        return false;
+    }
+    if (reset || !motion || !s.output.image || !s.depth.image || !s.motion.image || !rw || !rh) return false;
+    if (!make_mblur_pipeline()) return false;
+    if (!s.blur.image || s.blur.width != s.output.width || s.blur.height != s.output.height) {
+        if (now < s.blur_retry_at) return false;
+        if (!mblur_room()) {
+            s.blur_retry_at = now + 600;
+            logf("vk: motion blur: not 64 MB over the game's reserve free: no blur, asked again in 600 frames (MB1)");
+            return false;
+        }
+        if (!make_image(cmd, s.blur, VK_FORMAT_R16G16B16A16_SFLOAT, s.output.width, s.output.height)) {
+            s.blur_retry_at = now + 600;
+            logf("vk: motion blur: its %ux%u picture was not made: no blur, asked again in 600 frames (MB1)", s.output.width,
+                 s.output.height);
+            return false;
+        }
+        static bool told = false;
+        if (!told) {
+            told = true;
+            logf("vk: motion blur: the 3D smeared along its own motion before the HUD, shutter %d%% of a frame, at most %.0f px, "
+                 "%d samples (MB1; RX_VK_MBLUR=0: off)", pct, max_px, samples);
+        }
+    }
+    s.blur_used = now;
+    // (the game's depth d = da + db / view, from its projection: (1 - p22) / 2 and p23 / 2, as fsr3_math.h reads them)
+    const struct {
+        int32_t size[2];
+        float mv_scale[2];
+        float shutter, max_px, da, db;
+        int32_t flags, samples;
+    } pc{{(int32_t)s.output.width, (int32_t)s.output.height},
+         {(float)s.output.width / (float)rw, (float)s.output.height / (float)rh},
+         pct / 100.0f, max_px, (1.0f - projection[10]) * 0.5f, projection[11] * 0.5f, flipped ? 1 : 0, samples};
+    static_assert(sizeof pc == 40, "mblur.comp's push constants");
+    const VkDescriptorImageInfo info[4] = {{s.linear, s.output.view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {s.point, s.depth.view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {s.point, s.motion.view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {VK_NULL_HANDLE, s.blur.view, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet w[4]{};
+    for (uint32_t i = 0; i < 4; i++) {
+        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[i].dstBinding = i, w[i].descriptorCount = 1, w[i].pImageInfo = &info[i];
+        w[i].descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.mblur);
+    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.mblur_layout, 0, 4, w);
+    vkCmdPushConstants(cmd, s.mblur_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cmd, (s.output.width + 7) / 8, (s.output.height + 7) / 8, 1);
+    full_barrier(cmd);
+    return true;
 }
 
 /// The two passes' pipelines and the samplers, once (temporal_upscale stops trying when this fails)
@@ -594,6 +872,7 @@ bool make_actor_pipeline() {
 /// A range of guest memory as this recording binds it, by its device address (the pools and their mirrors have them)
 uint64_t device_address(const BufferRef& r) {
     if (!r) return 0;
+    if (r.address) return r.address;   // (2026-12-02, BDA1: cached on Pool, skips vkGetBufferDeviceAddress)
     VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
     da.buffer = r.buffer;
     const VkDeviceAddress base = vkGetBufferDeviceAddress(dev.device, &da);
@@ -612,11 +891,15 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
     State& s = st();
     struct Timed {
         State& s;
-        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-        ~Timed() { s.actor_ns += (std::chrono::steady_clock::now() - t0).count(); }
+        int64_t t0 = prof_now();
+        ~Timed() { s.actor_ns += prof_now() - t0; }
     } timed{s};
     std::vector<State::Skin> skins = std::move(s.skins);
     s.skins.clear();
+    std::vector<State::Rigid> rigids = std::move(s.rigids);
+    s.rigids.clear();
+    s.reset_rigid_tab();
+    const uint64_t rigid_now = texture_frame_no();
     // (2026-11-26, HK2, RX_VK_HEAP_KEEP2=1) the frame's list given back to s.skins once done with it (s.mu held, by
     // temporal_upscale, from here to then), so the next frame's draws fill the room it has: not a list grown again from nothing
     // by doubling, to ~260 KB, every frame (49.log: ~1.1 GB a run made and freed)
@@ -628,10 +911,25 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
             if (keep && s.skins.empty() && s.skins.capacity() < v.capacity()) v.clear(), s.skins.swap(v);
         }
     } give_back{s, skins};
-    std::unordered_map<uint64_t, State::Pose> old = std::move(s.poses);
+    struct RigidKeep {
+        State& s;
+        std::vector<State::Rigid>& v;
+        uint64_t frame;
+        ~RigidKeep() {
+            s.prev_rigids.swap(v);
+            s.prev_rigids_frame = frame;
+            static const bool keep = [] { const char* e = getenv("RX_VK_HEAP_KEEP2"); return !e || atoi(e) != 0; }();
+            if (keep && s.rigids.empty() && s.rigids.capacity() < v.capacity()) v.clear(), s.rigids.swap(v);
+        }
+    } rigid_keep{s, rigids, rigid_now};
+    s.prev_poses.swap(s.poses);
     s.poses.clear();
+    auto& old = s.prev_poses;
     static const bool off = env_switch("RX_VK_DLSS_ACTORS") == 0;
-    if (off || skins.empty() || !make_actor_pipeline()) return 0;
+    if (off || (skins.empty() && rigids.empty()) || !make_actor_pipeline()) {
+        s.prev_pose_bytes.swap(s.pose_bytes);
+        return 0;
+    }
     for (auto& b : s.pose_buffers)
         if (!b.buffer) {
             if (!create_device_buffer(kPoseBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
@@ -643,18 +941,20 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
     const State::PoseBuffer& here = s.pose_buffers[s.pose_at];
     const State::PoseBuffer& there = s.pose_buffers[s.pose_at ^ 1];
     static const uint32_t tolerance = env_switch("RX_VK_DLSS_ACTOR_TOL") >= 0 ? (uint32_t)env_switch("RX_VK_DLSS_ACTOR_TOL") : 64;
-    std::vector<ActorPush> draws;
-    std::vector<uint32_t> counts;
+    static const bool skip_still = env_switch("RX_VK_DLSS_ACTOR_SKIP_STILL") != 0;   // (ACT5: skip GPU draw when pose bytes are bit-identical)
+    auto& draws = s.scratch_draws;
+    auto& counts = s.scratch_counts;
+    auto& staged = s.scratch_staged;
+    draws.clear(), counts.clear(), staged.clear();
     // (the poses read at the draws go through a host-visible stage, copied into the pose buffer in one go after the loop: the
     // GPU's order as the copies from the game's memory had it, and no write into a buffer a frame in flight still reads)
     State::Upload& stage = s.pose_stages[s.pose_stage_at];
     s.pose_stage_at = (s.pose_stage_at + 1) % (int)(sizeof s.pose_stages / sizeof s.pose_stages[0]);
-    const bool any_read =
+    const bool any_read = !rigids.empty() ||
         std::any_of(skins.begin(), skins.end(), [](const State::Skin& k) { return k.pose != State::Skin::kNoPose; });
     if (any_read && !stage.buffer &&
         !create_buffer_cached(kPoseBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, stage.buffer, stage.memory, &stage.map))
         stage = {};
-    std::vector<VkBufferCopy> staged;
     // (which of the frame before's draws each of this frame's is. A draw with its pose read at the draw pairs by place (its
     // origin plus its bones' mean translation: dlss_actor::place_of): all copies of its model at once, the nearest pairs
     // first, or by draw order where that is as good, never further apart than the reach: dlss_actor::pair_by_place. Else
@@ -688,31 +988,33 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
     const auto read_at_draw = [&](const State::Skin& k) {
         return k.pose != State::Skin::kNoPose && stage.map && (size_t)k.pose + 16 + (size_t)k.nbones * 48 <= s.pose_bytes.size();
     };
-    struct Copies {
-        std::vector<dlss_actor::Placed> now, then;
-        std::vector<size_t> skin;    // (now's: its index in skins)
-        std::vector<uint64_t> key;   // (then's: its key)
-    };
-    std::unordered_map<uint64_t, Copies> models;
+    auto& models = s.scratch_models;
+    if (models.size() > 256) models.clear();
+    else
+        for (auto& [mk, c] : models) c.now.clear(), c.then.clear(), c.skin.clear(), c.key.clear();
     for (const auto& [key, p] : old)
         if (p.placed) {
-            Copies& c = models[key >> 8];
+            State::ActorCopies& c = models[key >> 8];
             c.then.push_back({{p.place[0], p.place[1], p.place[2]}, (int)(key & 0xff)});
             c.key.push_back(key);
         }
-    std::vector<float> places(skins.size() * 3, 0.0f);
+    auto& places = s.scratch_places;
+    places.assign(skins.size() * 3, 0.0f);
     for (size_t i = 0; i < skins.size(); i++) {
         const State::Skin& k = skins[i];
         if (k.k.depth != cam.depth || !read_at_draw(k)) continue;
         float* place = &places[i * 3];
         dlss_actor::place_of(s.pose_bytes.data() + k.pose, k.nbones, place);
-        Copies& c = models[k.key >> 8];
+        State::ActorCopies& c = models[k.key >> 8];
         c.now.push_back({{place[0], place[1], place[2]}, (int)(k.key & 0xff)});
         c.skin.push_back(i);
     }
-    std::vector<uint64_t> pair_key(skins.size(), 0);
-    std::vector<char> paired(skins.size(), 0);
-    std::unordered_set<uint64_t> taken_by_place;   // (the frame before's draws paired by place: not a fallback's by n-th too)
+    auto& pair_key = s.scratch_pair_key;
+    auto& paired = s.scratch_paired;
+    auto& taken_by_place = s.scratch_taken;
+    pair_key.assign(skins.size(), 0);
+    paired.assign(skins.size(), 0);
+    taken_by_place.clear();
     for (const auto& [model, c] : models) {
         if (c.now.empty() || c.then.empty()) continue;
         const std::vector<int> pairs = dlss_actor::pair_by_place(c.now, c.then, reach);
@@ -720,23 +1022,46 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
             if (pairs[a] >= 0)
                 pair_key[c.skin[a]] = c.key[pairs[a]], paired[c.skin[a]] = 1, taken_by_place.insert(c.key[pairs[a]]);
     }
+    const bool diag = [] { static const bool on = env_switch("RX_VK_DLSS_ACTOR_DIAG") > 0; return on; }();
+    static bool diag_done = false;
+    bool diag_frame = false;
+    if (diag && !diag_done && history && s.actor_frames >= 30 && !skins.empty()) {
+        diag_frame = true;
+        diag_done = true;
+        logf("vk: actor-diag f%llu BEGIN skins=%zu reach=%.3f tol=%u", (unsigned long long)now, skins.size(),
+             (double)reach, tolerance);
+    }
     uint32_t at = 0;
     for (size_t i = 0; i < skins.size(); i++) {
         const State::Skin& k = skins[i];
         if (k.k.depth != cam.depth) continue;
         const uint32_t bytes = 16 + k.nbones * 48;
-        if (at + bytes > kPoseBytes) break;
+        if (at + bytes > kPoseBytes) {
+            if (diag_frame)
+                logf("vk: actor-diag f%llu prog=%016llx n=%d bsz=%llu SKIP pose_buf_full (at=%u bytes=%u)",
+                     (unsigned long long)now, (unsigned long long)k.k.program, k.k.count,
+                     (unsigned long long)k.k.bones_size, at, bytes);
+            break;
+        }
         const bool placed = read_at_draw(k);
         const float* place = &places[i * 3];
         if (placed) {
             std::memcpy((uint8_t*)stage.map + at, s.pose_bytes.data() + k.pose, bytes);
-            staged.push_back({at, at, bytes});
+            if (!staged.empty() && staged.back().srcOffset + staged.back().size == at &&
+                staged.back().dstOffset + staged.back().size == at)
+                staged.back().size += bytes;
+            else
+                staged.push_back({at, at, bytes});
             s.poses_read++;
         } else {
             // (this frame's pose, from where the game has it now: its bones, then its origin at the object's 0x40)
             const BufferRef bones = gpu_buffer_bind(k.k.bones, (uint64_t)k.nbones * 48, false);
             const BufferRef origin = gpu_buffer_bind(k.k.object + 0x40, 12, false);
             if (!bones || !origin) {
+                if (diag_frame)
+                    logf("vk: actor-diag f%llu prog=%016llx n=%d bsz=%llu SKIP bind_bones_origin",
+                         (unsigned long long)now, (unsigned long long)k.k.program, k.k.count,
+                         (unsigned long long)k.k.bones_size);
                 s.actor_skipped++;
                 continue;
             }
@@ -746,7 +1071,7 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
             s.poses_copied++;
         }
         State::Pose& kept = s.poses[k.key];
-        kept = {at, k.nbones, now, placed, {place[0], place[1], place[2]}};
+        kept = {at, k.nbones, placed ? k.pose : State::Skin::kNoPose, now, placed, {place[0], place[1], place[2]}};
         const uint32_t mine = at;
         at += (bytes + 15) & ~15u;
         // (the frame before's draw it pairs with: by place (above) when that frame's copies of its model were read at their
@@ -759,15 +1084,167 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
             it = old.find(pair_key[i]);
         }
         if (!history || it == old.end() || it->second.frame != s.last_frame || it->second.nbones != k.nbones) {
+            if (diag_frame)
+                logf("vk: actor-diag f%llu prog=%016llx n=%d bv=%d bsz=%llu SKIP pair(hist=%d found=%d lf=%llu nb=%u/%u)",
+                     (unsigned long long)now, (unsigned long long)k.k.program, k.k.count, k.k.base_vertex,
+                     (unsigned long long)k.k.bones_size, history ? 1 : 0, it != old.end() ? 1 : 0,
+                     (unsigned long long)(it != old.end() ? it->second.frame : 0), k.nbones,
+                     it != old.end() ? it->second.nbones : 0);
             s.actor_skipped++;
+            continue;
+        }
+        // (2026-12-02, ACT5) When an actor's origin and every bone matrix are bit-for-bit identical to last frame's paired pose,
+        // its world position did not change, so its screen-space motion vector is mathematically identical to the camera pass's
+        // already in s.motion. Pose is still stored in `here` + `s.poses` so motion resumes on the exact frame it moves.
+        if (skip_still && !diag_frame && placed && it->second.placed && it->second.pose_off != State::Skin::kNoPose &&
+            (size_t)it->second.pose_off + bytes <= s.prev_pose_bytes.size() &&
+            std::memcmp(s.pose_bytes.data() + k.pose, s.prev_pose_bytes.data() + it->second.pose_off, bytes) == 0) {
+            s.actor_still_skipped++;
             continue;
         }
         // (the vertices and indices where the game has them: its buffers as this recording binds them)
         const uint64_t va = device_address(gpu_buffer_bind(k.k.vbuf, k.k.vsize, false));
         const uint64_t ia = device_address(gpu_buffer_bind(k.k.ibuf, (uint64_t)k.k.count << k.k.itype, false));
         if (!va || !ia || va % 4 || k.k.count <= 0 || k.k.itype < 0 || k.k.itype > 2) {
+            if (diag_frame)
+                logf("vk: actor-diag f%llu prog=%016llx n=%d bv=%d bsz=%llu SKIP va_ia(va=%llx ia=%llx it=%d)",
+                     (unsigned long long)now, (unsigned long long)k.k.program, k.k.count, k.k.base_vertex,
+                     (unsigned long long)k.k.bones_size, (unsigned long long)va, (unsigned long long)ia, k.k.itype);
             s.actor_skipped++;
             continue;
+        }
+        if (diag_frame) {
+            float o0[3]{};
+            if (placed) std::memcpy(o0, s.pose_bytes.data() + k.pose, 12);
+            // CPU-skin 32 sampled vertices using the exact dlss_actor.vert math to see where this draw lands on screen
+            int vis = 0, bad_vi = 0, samp_n = 0;
+            float nx_lo = 1e9f, nx_hi = -1e9f, ny_lo = 1e9f, ny_hi = -1e9f, z_lo = 1e9f, z_hi = -1e9f;
+            float ws_lo = 1e9f, ws_hi = -1e9f;
+            double mvx_sum = 0.0, mvy_sum = 0.0;
+            int mv_cnt = 0;
+            const bool detail = (k.k.program == 0xe56b2a466be24f0full || k.k.program == 0x22412f4b555c8582ull ||
+                                 k.k.count >= 20000);
+            auto f16_to_f32 = [](uint16_t h) -> float {
+                const uint32_t sign = (uint32_t)(h >> 15) << 31;
+                const uint32_t exp = (h >> 10) & 0x1fu, mant = h & 0x3ffu;
+                uint32_t bits = 0;
+                if (exp == 0) {
+                    if (mant) {
+                        float v = std::ldexp((float)mant, -24);
+                        return sign ? -v : v;
+                    }
+                    bits = sign;
+                } else if (exp == 31) {
+                    bits = sign | 0x7f800000u | (mant << 13);
+                } else {
+                    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+                }
+                float r;
+                std::memcpy(&r, &bits, 4);
+                return r;
+            };
+            auto mul4 = [](const float m[16], const float p[4], float out[4]) {
+                for (int r = 0; r < 4; r++)
+                    out[r] = m[r * 4 + 0] * p[0] + m[r * 4 + 1] * p[1] + m[r * 4 + 2] * p[2] + m[r * 4 + 3] * p[3];
+            };
+            const uint32_t vcnt = (uint32_t)std::min<uint64_t>(k.k.vsize / k.k.stride, UINT32_MAX);
+            const int isz = 1 << k.k.itype;
+            const int step = std::max(1, k.k.count / 32);
+            const uint8_t* pbytes = placed ? (s.pose_bytes.data() + k.pose) : nullptr;
+            uint8_t vraw[256]{};
+            for (int si = 0; si < k.k.count && samp_n < 32; si += step, samp_n++) {
+                uint32_t idx_val = 0;
+                if (!memory_read_as_submitted(k.k.ibuf + (uint64_t)si * isz, &idx_val, isz)) continue;
+                const int vi = k.k.base_vertex + (int)idx_val;
+                if (vi < 0 || (uint32_t)vi >= vcnt || k.k.stride > sizeof vraw) { bad_vi++; continue; }
+                if (!memory_read_as_submitted(k.k.vbuf + (uint64_t)(uint32_t)vi * k.k.stride, vraw, k.k.stride)) continue;
+                float lp[4] = {0, 0, 0, 1};
+                if (k.k.formats & dlss_actor::kHalfPosition) {
+                    uint16_t h[3];
+                    std::memcpy(h, vraw + k.k.pos, 6);
+                    lp[0] = f16_to_f32(h[0]), lp[1] = f16_to_f32(h[1]), lp[2] = f16_to_f32(h[2]);
+                } else {
+                    std::memcpy(lp, vraw + k.k.pos, 12);
+                }
+                float wpos[3] = {0, 0, 0}, wsum = 0.0f;
+                uint32_t jj[8]{};
+                float ww[8]{};
+                int inf = 0;
+                for (int set = 0; set < k.k.sets; set++) {
+                    const int ninf = (k.k.formats & (dlss_actor::kSingle << set)) ? 1
+                                   : (k.k.formats & (dlss_actor::kPair << set))   ? 2
+                                   : (k.k.formats & (dlss_actor::kTriple << set)) ? 3
+                                                                                  : 4;
+                    const bool bj = (k.k.formats & (dlss_actor::kByteJoints << set)) != 0;
+                    const bool nw = (k.k.formats & (dlss_actor::kNoWeight << set)) != 0;
+                    for (int j = 0; j < ninf; j++) {
+                        uint32_t joint = 0;
+                        if (bj) joint = vraw[k.k.joints[set] + j];
+                        else std::memcpy(&joint, vraw + k.k.joints[set] + 2 * j, 2);
+                        const float wt = nw ? 1.0f : (float)vraw[k.k.weights[set] + j] / 255.0f;
+                        if (inf < 8) jj[inf] = joint, ww[inf] = wt, inf++;
+                        wsum += wt;
+                        if (pbytes && wt > 0.0f && joint < k.nbones) {
+                            float bm[12];
+                            std::memcpy(bm, pbytes + 16 + (size_t)joint * 48, 48);
+                            wpos[0] += wt * (bm[0] * lp[0] + bm[1] * lp[1] + bm[2] * lp[2] + bm[3]);
+                            wpos[1] += wt * (bm[4] * lp[0] + bm[5] * lp[1] + bm[6] * lp[2] + bm[7]);
+                            wpos[2] += wt * (bm[8] * lp[0] + bm[9] * lp[1] + bm[10] * lp[2] + bm[11]);
+                        }
+                    }
+                }
+                if ((k.k.formats & dlss_actor::kNormWeight) && wsum > 1e-4f) {
+                    wpos[0] /= wsum, wpos[1] /= wsum, wpos[2] /= wsum;
+                    wsum = 1.0f;
+                }
+                ws_lo = std::min(ws_lo, wsum), ws_hi = std::max(ws_hi, wsum);
+                const float wp4[4] = {wpos[0] + o0[0], wpos[1] + o0[1], wpos[2] + o0[2], 1.0f};
+                float clip[4]{}, bclip[4]{};
+                mul4(cam.current, wp4, clip);
+                mul4(before, wp4, bclip);
+                if (clip[3] > 1e-6f) {
+                    const float nx = clip[0] / clip[3], ny = -clip[1] / clip[3];
+                    const float nz = (clip[2] + clip[3]) * 0.5f / clip[3];
+                    nx_lo = std::min(nx_lo, nx), nx_hi = std::max(nx_hi, nx);
+                    ny_lo = std::min(ny_lo, ny), ny_hi = std::max(ny_hi, ny);
+                    z_lo = std::min(z_lo, nz), z_hi = std::max(z_hi, nz);
+                    if (nx >= -1.0f && nx <= 1.0f && ny >= -1.0f && ny <= 1.0f && nz >= 0.0f && nz <= 1.0f) vis++;
+                    if (bclip[3] > 1e-6f) {
+                        const float nowx = clip[0] / clip[3] - cam.jitter[0], nowy = clip[1] / clip[3] - cam.jitter[1];
+                        const float thx = bclip[0] / bclip[3], thy = bclip[1] / bclip[3];
+                        mvx_sum += (thx - nowx) * 0.5 * rw, mvy_sum += (nowy - thy) * 0.5 * rh, mv_cnt++;
+                    }
+                }
+                if (detail && samp_n < 3) {
+                    float va12[4]{};
+                    if (k.k.stride >= 20) {
+                        uint16_t h12[4];
+                        std::memcpy(h12, vraw + 12, 8);
+                        for (int c = 0; c < 4; c++) va12[c] = f16_to_f32(h12[c]);
+                    }
+                    logf("vk: actor-diag   v[%d] vi=%d lp=(%.3f,%.3f,%.3f) va12=(%.3f,%.3f,%.3f,%.3f) j=(%u,%u,%u,%u,%u) w=(%.2f,%.2f,%.2f,%.2f,%.2f) wp=(%.2f,%.2f,%.2f) clip=(%.2f,%.2f,%.2f,%.2f)",
+                         samp_n, vi, lp[0], lp[1], lp[2], va12[0], va12[1], va12[2], va12[3],
+                         jj[0], jj[1], jj[2], jj[3], jj[4], ww[0], ww[1], ww[2], ww[3], ww[4],
+                         wp4[0], wp4[1], wp4[2], clip[0], clip[1], clip[2], clip[3]);
+                }
+            }
+            if (detail) {
+                float u1f[24]{};
+                if (memory_read_as_submitted(k.k.object, u1f, sizeof u1f))
+                    logf("vk: actor-diag   u1=%llx f0..15: (%.2f,%.2f,%.2f,%.2f) (%.2f,%.2f,%.2f,%.2f) (%.2f,%.2f,%.2f,%.2f) (%.2f,%.2f,%.2f,%.2f) o=(%.2f,%.2f,%.2f,%.2f)",
+                         (unsigned long long)k.k.object, u1f[0], u1f[1], u1f[2], u1f[3], u1f[4], u1f[5], u1f[6], u1f[7],
+                         u1f[8], u1f[9], u1f[10], u1f[11], u1f[12], u1f[13], u1f[14], u1f[15],
+                         u1f[16], u1f[17], u1f[18], u1f[19]);
+            }
+            logf("vk: actor-diag f%llu DRAW prog=%016llx n=%d bv=%d bsz=%llu nb=%u vis=%d/%d bad=%d ndcX=[%.2f..%.2f] ndcY=[%.2f..%.2f] z=[%.4f..%.4f] ws=[%.2f..%.2f] mv=(%.1f,%.1f) plc=(%.2f,%.2f,%.2f)",
+                 (unsigned long long)now, (unsigned long long)k.k.program, k.k.count, k.k.base_vertex,
+                 (unsigned long long)k.k.bones_size, k.nbones, vis, samp_n, bad_vi,
+                 nx_lo < 1e8f ? nx_lo : 0.0f, nx_hi > -1e8f ? nx_hi : 0.0f,
+                 ny_lo < 1e8f ? ny_lo : 0.0f, ny_hi > -1e8f ? ny_hi : 0.0f,
+                 z_lo < 1e8f ? z_lo : 0.0f, z_hi > -1e8f ? z_hi : 0.0f,
+                 ws_lo < 1e8f ? ws_lo : 0.0f, ws_hi > -1e8f ? ws_hi : 0.0f,
+                 mv_cnt ? mvx_sum / mv_cnt : 0.0, mv_cnt ? mvy_sum / mv_cnt : 0.0,
+                 place[0], place[1], place[2]);
         }
         ActorPush a{};
         a.vertices = va, a.count = (uint32_t)std::min<uint64_t>(k.k.vsize / k.k.stride, UINT32_MAX);
@@ -783,12 +1260,178 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
         draws.push_back(a);
         counts.push_back((uint32_t)k.k.count);
     }
+    // (2026-12-02, ACT6) Moving 0-bone rigid props (held rocks/pots, thrown props, crates, doors, platforms):
+    // Pass 1 filters out stationary scenery bit-for-bit in O(1) via s.rigid_prev_* (0 staging bytes, 0 GPU draws).
+    // Pass 2 pairs only the ~1-20 rigids that moved against unmatched prev_rigids of the same model via pair_by_place,
+    // stages both now (64 B) and then (64 B) into here.buffer, and emits kRigid actor motion draws.
+    if (history && s.prev_rigids_frame == s.last_frame && !rigids.empty() && !s.prev_rigids.empty() && stage.map) {
+        s.reset_rigid_prev_tab();
+        const uint32_t rmask = State::kRigidTab - 1, rgen = s.rigid_prev_gen_val;
+        const size_t nprev = std::min<size_t>(s.prev_rigids.size(), 2048);
+        for (size_t j = 0; j < nprev; j++) {
+            uint32_t slot = (uint32_t)s.prev_rigids[j].pose_hash & rmask;
+            for (uint32_t probe = 0; probe < State::kRigidTab; probe++, slot = (slot + 1) & rmask) {
+                if (s.rigid_prev_gen[slot] != rgen) {
+                    s.rigid_prev_gen[slot] = rgen;
+                    s.rigid_prev_hash[slot] = s.prev_rigids[j].pose_hash;
+                    s.rigid_prev_idx[slot] = (uint16_t)j;
+                    break;
+                }
+            }
+        }
+        auto& now_done = s.scratch_rigid_done;
+        auto& prev_used = s.scratch_rigid_used;
+        now_done.assign(rigids.size(), 0);
+        prev_used.assign(nprev, 0);
+        size_t r_still = 0, r_moving = 0, r_drawn = 0;
+        for (size_t i = 0; i < rigids.size(); i++) {
+            const State::Rigid& rn = rigids[i];
+            if (rn.k.depth != cam.depth) {
+                now_done[i] = 1;
+                continue;
+            }
+            uint32_t slot = (uint32_t)rn.pose_hash & rmask;
+            for (uint32_t probe = 0; probe < State::kRigidTab; probe++, slot = (slot + 1) & rmask) {
+                if (s.rigid_prev_gen[slot] != rgen) break;
+                if (s.rigid_prev_hash[slot] != rn.pose_hash) continue;
+                const size_t j = s.rigid_prev_idx[slot];
+                if (prev_used[j]) continue;
+                const State::Rigid& rp = s.prev_rigids[j];
+                if (rp.model == rn.model && std::memcmp(rp.pose, rn.pose, 64) == 0) {
+                    now_done[i] = 1;
+                    prev_used[j] = 1;
+                    r_still++;
+                    break;
+                }
+            }
+        }
+        s.actor_rigid_still += r_still;
+        auto& rmodels = s.scratch_rigid_models;
+        if (rmodels.size() > 128) rmodels.clear();
+        else
+            for (auto& [mk, c] : rmodels) c.now.clear(), c.then.clear(), c.skin.clear(), c.key.clear();
+        for (size_t i = 0; i < rigids.size(); i++) {
+            if (now_done[i]) continue;
+            r_moving++;
+            State::ActorCopies& c = rmodels[rigids[i].model];
+            const int nth = (int)c.now.size();
+            c.now.push_back({{rigids[i].place[0], rigids[i].place[1], rigids[i].place[2]}, nth});
+            c.skin.push_back(i);
+        }
+        if (r_moving > 0) {
+            for (size_t j = 0; j < nprev; j++) {
+                if (prev_used[j]) continue;
+                auto it = rmodels.find(s.prev_rigids[j].model);
+                if (it == rmodels.end()) continue;
+                State::ActorCopies& c = it->second;
+                const int nth = (int)c.then.size();
+                c.then.push_back({{s.prev_rigids[j].place[0], s.prev_rigids[j].place[1], s.prev_rigids[j].place[2]}, nth});
+                c.key.push_back((uint64_t)j);
+            }
+            // (2026-12-02, ACT6b) Guard against false cross-pairing between adjacent static scenery copies (e.g. Kokiri
+            // boulder clusters where RX_VK_OCC_QUERIES=1 / frustum / LOD drops one rock for 1 frame and pairs it with
+            // its neighbor 1.2 m away -> 40-px tear across the static boulder in rocks.log / 22-51-41.mp4 frame 344):
+            // 1) Tight rigid reach (default 0.85 world units/frame = 25.5 u/s at 30 fps; ~4x Link's run speed, below boulder spacing).
+            // 2) Scale invariance (<=1% multi-copy, <=2% lone) + rotation continuity (dot >= 0.90 multi-copy / 0.85 lone on all 3 axes).
+            // 3) 2-frame continuous motion gate for multi-copy models (blocks every 1-frame culling/LOD swap even between identical clones).
+            static const float rigid_reach_cap = [] {
+                const char* e = getenv("RX_VK_DLSS_ACTOR_RIGID_REACH");
+                if (!e || !*e) return 0.85f;
+                const float v = (float)atof(e);
+                return (std::isfinite(v) && v > 0.0f) ? v : 0.85f;
+            }();
+            const float rigid_reach = std::min(reach, rigid_reach_cap);
+            for (const auto& [mk, c] : rmodels) {
+                if (c.now.empty() || c.then.empty() || c.now.size() > 64 || c.then.size() > 64) continue;
+                size_t total_copies = 0;
+                for (size_t i = 0; i < rigids.size(); i++)
+                    if (rigids[i].model == mk && rigids[i].k.depth == cam.depth) total_copies++;
+                const bool multi = total_copies > 1;
+                const float max_scale_diff = multi ? 0.01f : 0.02f;
+                const float min_axis_dot = multi ? 0.90f : 0.85f;
+                const std::vector<int> pairs = dlss_actor::pair_by_place(c.now, c.then, rigid_reach);
+                for (size_t a = 0; a < pairs.size(); a++) {
+                    if (pairs[a] < 0) continue;
+                    State::Rigid& rn = rigids[c.skin[a]];
+                    const State::Rigid& rp = s.prev_rigids[(size_t)c.key[(size_t)pairs[a]]];
+                    if (std::memcmp(rn.pose, rp.pose, 64) == 0) continue;
+                    float mn[12], mp[12];
+                    std::memcpy(mn, rn.pose + 16, sizeof mn);
+                    std::memcpy(mp, rp.pose + 16, sizeof mp);
+                    bool rigid_ok = true;
+                    float min_dot = 1.0f;
+                    for (int row = 0; row < 3; row++) {
+                        const float* a3 = mn + row * 4;
+                        const float* b3 = mp + row * 4;
+                        const float ln = std::sqrt(a3[0] * a3[0] + a3[1] * a3[1] + a3[2] * a3[2]);
+                        const float lp = std::sqrt(b3[0] * b3[0] + b3[1] * b3[1] + b3[2] * b3[2]);
+                        const float hi = std::max(ln, lp);
+                        if (!(hi > 1e-4f) || std::fabs(ln - lp) > max_scale_diff * hi) {
+                            rigid_ok = false;
+                            break;
+                        }
+                        const float dot = (a3[0] * b3[0] + a3[1] * b3[1] + a3[2] * b3[2]) / (ln * lp);
+                        if (!(dot >= min_axis_dot)) {
+                            rigid_ok = false;
+                            break;
+                        }
+                        min_dot = std::min(min_dot, dot);
+                    }
+                    if (!rigid_ok) continue;
+                    const float dx = rn.place[0] - rp.place[0], dy = rn.place[1] - rp.place[1], dz = rn.place[2] - rp.place[2];
+                    const float dist2 = dx * dx + dy * dy + dz * dz;
+                    if (dist2 < 1e-6f && (1.0f - min_dot) < 1e-5f) continue;   // (ignore 1-ULP static float jitter)
+                    rn.moving = true;
+                    if (multi && !rp.moving) continue;   // (multi-copy model: require 2 consecutive frames of motion)
+                    if (at + 128 > kPoseBytes) break;
+                    const uint64_t va = device_address(gpu_buffer_bind(rn.k.vbuf, rn.k.vsize, false));
+                    const uint64_t ia = device_address(gpu_buffer_bind(rn.k.ibuf, (uint64_t)rn.k.count << rn.k.itype, false));
+                    if (!va || !ia || va % 4 || rn.k.count <= 0 || rn.k.itype < 0 || rn.k.itype > 2) continue;
+                    std::memcpy((uint8_t*)stage.map + at, rn.pose, 64);
+                    std::memcpy((uint8_t*)stage.map + at + 64, rp.pose, 64);
+                    if (!staged.empty() && staged.back().srcOffset + staged.back().size == at &&
+                        staged.back().dstOffset + staged.back().size == at)
+                        staged.back().size += 128;
+                    else
+                        staged.push_back({at, at, 128});
+                    ActorPush ap{};
+                    ap.vertices = va;
+                    ap.count = (uint32_t)std::min<uint64_t>(rn.k.vsize / rn.k.stride, UINT32_MAX);
+                    dlss_actor::index_start(ia, rn.k.itype, &ap.indices, &ap.first);
+                    ap.origins[0] = here.address + at;
+                    ap.bones[0] = here.address + at + 16;
+                    ap.origins[1] = here.address + at + 64;
+                    ap.bones[1] = here.address + at + 80;
+                    ap.nbones = 1;
+                    ap.itype = (uint32_t)rn.k.itype;
+                    ap.base_vertex = rn.k.base_vertex;
+                    ap.stride = rn.k.stride / 4;
+                    ap.pos = rn.k.pos;
+                    ap.sets = 0;
+                    ap.formats = rn.k.formats;
+                    ap.tolerance = tolerance;
+                    draws.push_back(ap);
+                    counts.push_back((uint32_t)rn.k.count);
+                    at += 128;
+                    r_drawn++;
+                    s.actor_rigid_draws++;
+                }
+            }
+        }
+        if (diag_frame)
+            logf("vk: actor-diag f%llu RIGID total=%zu still=%zu moving=%zu drawn=%zu",
+                 (unsigned long long)now, rigids.size(), r_still, r_moving, r_drawn);
+    }
     if (!staged.empty()) {
         flush_mapped(stage.memory, at);
         vkCmdCopyBuffer(cmd, stage.buffer, here.buffer, (uint32_t)staged.size(), staged.data());
     }
+    s.prev_pose_bytes.swap(s.pose_bytes);   // (ACT5: retain this frame's pose bytes for next frame's still-actor check)
     s.pose_at ^= 1;
-    if (draws.empty()) return 0;
+    if (draws.empty()) {
+        s.actor_frames++;
+        return 0;
+    }
     // (the cameras: this frame's as drawn, the frame before's without its jitter, the jitter, the render size)
     State::Upload& u = s.uploads[s.upload_at];
     s.upload_at = (s.upload_at + 1) % (int)(sizeof s.uploads / sizeof s.uploads[0]);
@@ -799,7 +1442,17 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
     std::memcpy(head + 16, before, 64);
     head[32] = cam.jitter[0], head[33] = cam.jitter[1], head[34] = (float)rw, head[35] = (float)rh;
     flush_mapped(u.memory, dlss_actor::kHeadWords * 4);
-    full_barrier(cmd);   // (the poses copied)
+    {   // (ACT2: targeted pose-copy barrier; temporal_upscale already flushed s.motion before calling actor_motion)
+        VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        b.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+        b.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1, di.pMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cmd, &di);
+    }
+    texture_transition_layout(cmd, cam.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);   // (DS1: none with the switch off)
     VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     ca.imageView = s.motion.view, ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -812,7 +1465,7 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     const VkDescriptorBufferInfo bi{u.buffer, 0, dlss_actor::kHeadWords * 4};
-    const VkDescriptorImageInfo ii{s.point, dview, VK_IMAGE_LAYOUT_GENERAL};
+    const VkDescriptorImageInfo ii{s.point, dview, ds_layout(cam.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)};
     VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
     w[0].dstBinding = 0, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, w[0].pBufferInfo = &bi;
     w[1].dstBinding = 1, w[1].descriptorCount = 1, w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -828,41 +1481,121 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
 }
 
 /// The bones a skinned draw's vertices use (the largest joint with a weight, plus one), read once a model; 0 when its
-/// buffers cannot be read
-uint32_t bones_used(const SkinnedDraw& k) {
-    if (k.count <= 0 || k.count > (1 << 20) || k.itype < 0 || k.itype > 2 || !k.stride) return 0;
+/// buffers cannot be read. (2026-12-02, ACT4) Also detects 3-bone / 7-bone (and 2/6-bone) OoT meshes whose RGBA8 weight
+/// attribute pads unused trailing channel(s) with 0xFF (making raw weight sum = 2.00 and launching vertices +10 m off-screen),
+/// returning the matching kTriple / kPair / kNormWeight bits in *extra_fmt.
+uint32_t bones_used(const SkinnedDraw& k, uint32_t* extra_fmt = nullptr, const char** fail_why = nullptr) {
+    if (extra_fmt) *extra_fmt = 0;
+    const auto fail = [&](const char* w) -> uint32_t {
+        if (fail_why) *fail_why = w;
+        return 0;
+    };
+    if (k.count <= 0 || k.count > (1 << 20) || k.itype < 0 || k.itype > 2 || !k.stride) return fail("args");
     std::vector<uint8_t> idx((size_t)k.count << k.itype);
-    if (!memory_read_as_submitted(k.ibuf, idx.data(), idx.size())) return 0;
+    if (!memory_read_as_submitted(k.ibuf, idx.data(), idx.size())) return fail("ibuf_read");
+    const uint32_t restart = k.itype == 0 ? 0xffu : k.itype == 1 ? 0xffffu : 0xffffffffu;
     uint32_t lo = UINT32_MAX, hi = 0;
     for (int i = 0; i < k.count; i++) {
         uint32_t v = 0;
         std::memcpy(&v, idx.data() + ((size_t)i << k.itype), (size_t)1 << k.itype);
+        if (v == restart) continue;
         lo = std::min(lo, v), hi = std::max(hi, v);
     }
+    if (lo > hi) return fail("empty_idx");
     const int64_t first = (int64_t)k.base_vertex + lo, n = (int64_t)hi - lo + 1;
-    if (first < 0 || n > (1 << 20) || (uint64_t)(first + n) * k.stride > k.vsize) return 0;
+    if (first < 0 || n > (1 << 20) || (k.vsize && (uint64_t)(first + n) * k.stride > k.vsize)) return fail("vbuf_bounds");
     std::vector<uint8_t> v((size_t)n * k.stride);
-    if (!memory_read_as_submitted(k.vbuf + (uint64_t)first * k.stride, v.data(), v.size())) return 0;
+    if (!memory_read_as_submitted(k.vbuf + (uint64_t)first * k.stride, v.data(), v.size())) return fail("vbuf_read");
+    uint32_t pad_fmt = 0;
+    static const bool pad_fix = env_switch("RX_VK_DLSS_ACTOR_PAD_FIX") != 0;
+    if (pad_fix && k.sets >= 1) {
+        const int last = k.sets - 1;
+        const bool last_rgba8 =
+            !(k.formats & ((dlss_actor::kSingle | dlss_actor::kPair | dlss_actor::kTriple | dlss_actor::kNoWeight) << last));
+        if (last_rgba8) {
+            uint64_t nz = 0, w3_ff = 0, w23_ff = 0;
+            uint64_t sum_all = 0, sum_no3 = 0, sum_no23 = 0;
+            for (int64_t i = 0; i < n; i++) {
+                const uint8_t* q = v.data() + (size_t)i * k.stride;
+                uint32_t wall = 0;
+                for (int set = 0; set < k.sets; set++) {
+                    const int ninf = (k.formats & (dlss_actor::kSingle << set)) ? 1
+                                   : (k.formats & (dlss_actor::kPair << set))   ? 2
+                                                                                : 4;
+                    if (k.formats & (dlss_actor::kNoWeight << set)) wall += 255u * (uint32_t)ninf;
+                    else
+                        for (int j = 0; j < ninf; j++) wall += q[k.weights[set] + j];
+                }
+                if (!wall) continue;
+                const uint32_t w2 = q[k.weights[last] + 2], w3 = q[k.weights[last] + 3];
+                nz++;
+                if (w3 == 255u) w3_ff++;
+                if (w2 == 255u && w3 == 255u) w23_ff++;
+                sum_all += wall;
+                sum_no3 += wall - w3;
+                sum_no23 += wall - w2 - w3;
+            }
+            if (nz > 0) {
+                const double avg_all = (double)sum_all / (double)nz;
+                const double avg_no3 = (double)sum_no3 / (double)nz;
+                const double avg_no23 = (double)sum_no23 / (double)nz;
+                const uint64_t thresh = (nz * 98u) / 100u;
+                if (w3_ff >= thresh && avg_all >= 480.0 && avg_no3 >= 240.0 && avg_no3 <= 270.0) {
+                    pad_fmt = dlss_actor::kTriple << last;
+                } else if (w23_ff >= thresh && avg_all >= 720.0 && avg_no23 >= 240.0 && avg_no23 <= 270.0) {
+                    pad_fmt = dlss_actor::kPair << last;
+                } else if (avg_all >= 320.0) {
+                    pad_fmt = dlss_actor::kNormWeight;
+                }
+                if (pad_fmt) {
+                    static const bool diag = env_switch("RX_VK_DLSS_ACTOR_DIAG") > 0;
+                    static int pad_logged = 0;
+                    if (diag && pad_logged < 24) {
+                        pad_logged++;
+                        const uint8_t* q0 = v.data();
+                        logf("vk: actor-diag ACT4 pad-fix prog=%016llx n=%d sets=%d avg_all=%.1f avg_no3=%.1f w3ff=%llu/%llu "
+                             "v0_w=(%u,%u,%u,%u) v0_j=(%u,%u,%u,%u) -> fmt+=%#x",
+                             (unsigned long long)k.program, k.count, k.sets, avg_all, avg_no3,
+                             (unsigned long long)w3_ff, (unsigned long long)nz,
+                             (unsigned)q0[k.weights[last]], (unsigned)q0[k.weights[last] + 1],
+                             (unsigned)q0[k.weights[last] + 2], (unsigned)q0[k.weights[last] + 3],
+                             (unsigned)q0[k.joints[last]], (unsigned)q0[k.joints[last] + 1],
+                             (unsigned)q0[k.joints[last] + 2], (unsigned)q0[k.joints[last] + 3], pad_fmt);
+                    }
+                }
+            }
+        }
+    }
+    if (extra_fmt) *extra_fmt = pad_fmt;
+    const uint32_t eff = k.formats | pad_fmt;
     uint32_t most = 0;
     for (int64_t i = 0; i < n; i++) {
         const uint8_t* q = v.data() + (size_t)i * k.stride;
-        for (int set = 0; set < k.sets; set++)
-            for (int j = 0; j < ((k.formats & (dlss_actor::kSingle << set)) ? 1 : (k.formats & (dlss_actor::kPair << set)) ? 2 : 4);
-                 j++) {   // (one in a single set, two in a pair; a set without weights weighs 1)
-                if (!(k.formats & (dlss_actor::kNoWeight << set)) && !q[k.weights[set] + j]) continue;
+        for (int set = 0; set < k.sets; set++) {
+            const int ninf = (eff & (dlss_actor::kSingle << set)) ? 1
+                           : (eff & (dlss_actor::kPair << set))   ? 2
+                           : (eff & (dlss_actor::kTriple << set)) ? 3
+                                                                  : 4;
+            for (int j = 0; j < ninf; j++) {   // (one in a single set, two in a pair, three in a triple; no weight weighs 1)
+                if (!(eff & (dlss_actor::kNoWeight << set)) && !q[k.weights[set] + j]) continue;
                 uint32_t joint = 0;
-                if (k.formats & (dlss_actor::kByteJoints << set)) joint = q[k.joints[set] + j];
+                if (eff & (dlss_actor::kByteJoints << set)) joint = q[k.joints[set] + j];
                 else std::memcpy(&joint, q + k.joints[set] + 2 * j, 2);
                 most = std::max(most, joint + 1);
             }
+        }
     }
+    if (!most) return fail("most0");
     return most;
 }
 
 /// The chain's images and buffers let go (the engine's own: its release)
 void drop_all() {
     State& s = st();
-    for (Image* im : {&s.color, &s.depth, &s.motion, &s.output}) drop_image(*im);
+    for (Image* im : {&s.color, &s.depth, &s.motion, &s.output, &s.lens_before, &s.lens_after, &s.blur, &s.fx_before,
+                      &s.fx_after, &s.fx_mask})
+        drop_image(*im);
+    s.lens_before_frame = s.lens_after_frame = 0;
     for (auto& pb : s.pose_buffers)   // (the actor motion's poses and cameras)
         if (pb.buffer) {
             const State::PoseBuffer gone = pb;
@@ -876,8 +1609,12 @@ void drop_all() {
                 later([gone] { destroy_buffer(gone.buffer, gone.memory); });
                 u = {};
             }
-    s.poses.clear(), s.skins.clear(), s.model_bones.clear();
-    s.pose_bytes = {}, s.poses_time = {};
+    s.poses.clear(), s.prev_poses.clear(), s.skins.clear(), s.model_bones.clear();
+    s.rigids.clear(), s.prev_rigids.clear(), s.prev_rigids_frame = 0;
+    s.pose_bytes = {}, s.prev_pose_bytes = {}, s.poses_time = {};
+    s.reset_frame_tabs();
+    s.reset_rigid_tab();
+    s.reset_rigid_prev_tab();
     if (!s.depth_views.empty()) {
         auto old = std::move(s.depth_views);
         s.depth_views.clear();
@@ -902,6 +1639,222 @@ bool temporal_colour_pair(VkFormat input, VkFormat output) {
     if (input == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && output == VK_FORMAT_B10G11R11_UFLOAT_PACK32) return true;
     return input == VK_FORMAT_R16G16B16A16_SFLOAT && output == VK_FORMAT_R16G16B16A16_SFLOAT &&
            temporal_scene_format(input);
+}
+
+/// (2026-12-03, FX1, RX_VK_FG_FX=1, off by default) Frame generation's additive effects (shaders/fx_mask.comp says how). Only
+/// while frame generation makes frames and this chain upscales. vk_draw.cpp calls temporal_fx_draw for each draw into the scene
+/// that is an additive effect, and for the next other draw while a run of them is open: a run's first draw copies the scene
+/// (fx_before), the draw that ends it copies it again (fx_after) and runs the mask's two passes, its pixels added to the
+/// frame's mask only if the run took no more than RX_VK_FG_FX_MAX % (8) of the picture. 4 runs a frame at most; a run still
+/// open at the upscale ends there. Its images (two of the scene's size and format, one R8: ~15 MB at 1746x982) are made only
+/// while 64 MB over the game's reserve and the eviction band is free (asked again 600 frames after a refusal)
+bool temporal_fx_wanted() {
+    static const bool on = env_switch("RX_VK_FG_FX") > 0;
+    return on && temporal_wanted() && framegen_on();
+}
+namespace {
+std::atomic<bool> fx_open{false};
+constexpr int kFxRuns = 4;
+struct FxRunLog { uint64_t prog = 0; int count = 0, inst = 0; bool indexed = false; };
+}  // namespace
+bool temporal_fx_run_open() { return fx_open.load(std::memory_order_relaxed); }
+/// (FX1c) the open run ended on cmd: the scene again, the run's pixels counted and, if few enough, added to the frame's mask
+void fx_close_run(VkCommandBuffer cmd) {
+#ifdef HAVE_FX_MASK
+    State& s = st();
+    const uint64_t now = texture_frame_no();
+    fx_open.store(false, std::memory_order_relaxed);
+    if (!s.fx_tex || !texture_alive(s.fx_gpu, s.fx_tex, s.fx_image) || !s.fx_before.image) return;
+    const uint32_t w = s.fx_before.width, h = s.fx_before.height;
+    if (!s.fx_pipe) {
+        if (s.fx_tried) return;
+        s.fx_tried = true;
+        const VkDescriptorType types[4] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                           VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+        if (!dev.push_descriptor || !vkCmdPushDescriptorSetKHR ||
+            !create_buffer_cached(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, s.fx_cnt,
+                                  s.fx_cnt_mem, &s.fx_cnt_map) ||
+            !make_pipeline(BUILTIN_SPV_ARGS(FX_MASK_COMP_SPV), types, 4, 28, s.fx_set, s.fx_layout, s.fx_pipe)) {
+            logf("vk: fg effects: the mask's pipeline was not made: no effect mask (FX1)");
+            return;
+        }
+    }
+    if (!make_image(cmd, s.fx_mask, VK_FORMAT_R8_UNORM, w, h, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+        s.fx_retry_at = now + 600;
+        return;
+    }
+    const int slot = s.fx_runs - 1;
+    if (slot < 0 || slot >= kFxRuns) return;
+    full_barrier(cmd);
+    const VkImageCopy c{{VK_IMAGE_ASPECT_COLOR_BIT, s.fx_level, s.fx_layer, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        {0, 0, 0}, {w, h, 1}};
+    vkCmdCopyImage(cmd, s.fx_image, VK_IMAGE_LAYOUT_GENERAL, s.fx_after.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    if (s.fx_mask_frame != now) {   // (the frame's first run: its mask and counts start empty)
+        const VkClearColorValue zero{};
+        const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, s.fx_mask.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+        vkCmdFillBuffer(cmd, s.fx_cnt, 0, 4 * kFxRuns, 0);
+        s.fx_mask_frame = now;
+    }
+    full_barrier(cmd);
+    static const float rel = getenv("RX_VK_FG_FX_REL") ? std::clamp((float)atof(getenv("RX_VK_FG_FX_REL")), 0.0f, 2.0f) : 0.03f;
+    static const float abs_ = getenv("RX_VK_FG_FX_ABS") ? std::clamp((float)atof(getenv("RX_VK_FG_FX_ABS")), 0.001f, 2.0f) : 0.03f;
+    static const float max_share =
+        getenv("RX_VK_FG_FX_MAX") ? std::clamp((float)atof(getenv("RX_VK_FG_FX_MAX")), 0.1f, 100.0f) / 100.0f : 0.08f;
+    struct { int32_t size[2]; float rel, abs_, max_share; int32_t mode, slot; } pc{{(int32_t)w, (int32_t)h}, rel, abs_, max_share, 0,
+                                                                                  slot};
+    static_assert(sizeof pc == 28, "fx_mask.comp's push constants");
+    const VkDescriptorImageInfo info[3] = {{s.point, s.fx_before.view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {s.point, s.fx_after.view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {VK_NULL_HANDLE, s.fx_mask.view, VK_IMAGE_LAYOUT_GENERAL}};
+    const VkDescriptorBufferInfo binfo{s.fx_cnt, 0, 64};
+    VkWriteDescriptorSet wr[4]{};
+    for (uint32_t i = 0; i < 4; i++) {
+        wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr[i].dstBinding = i, wr[i].descriptorCount = 1;
+        if (i < 3) wr[i].pImageInfo = &info[i];
+        else wr[i].pBufferInfo = &binfo;
+        wr[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                                     : i == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.fx_pipe);
+    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.fx_layout, 0, 4, wr);
+    vkCmdPushConstants(cmd, s.fx_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);   // (mode 0: the run's pixels counted)
+    full_barrier(cmd);
+    pc.mode = 1;
+    vkCmdPushConstants(cmd, s.fx_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);   // (mode 1: added to the frame's mask if few enough)
+    full_barrier(cmd);
+    s.fx_mask_ok = now;
+#else
+    (void)cmd;
+#endif
+}
+void temporal_fx_draw(VkCommandBuffer cmd, Texture* color0, uint32_t level, uint32_t layer, bool effect, uint64_t prog, int count,
+                      int instances, bool indexed, void (*end_pass_fn)(VkCommandBuffer)) {
+    static FxRunLog runs_log[kFxRuns];
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    const uint64_t now = texture_frame_no();
+    if (s.fx_frame_seen != now) {   // (a new frame: the last one's open run, if any, is let go)
+        if (s.fx_frame_seen && now >= s.fx_log_at && s.fx_cnt_map) {   // (every 600 frames: what the runs were)
+            s.fx_log_at = now + 600;
+            invalidate_mapped(s.fx_cnt_mem, 64);
+            const volatile uint32_t* n = (const volatile uint32_t*)s.fx_cnt_map;
+            const float px = s.fx_before.width ? (float)s.fx_before.width * (float)s.fx_before.height : 1.0f;
+            static const float max_share =
+                getenv("RX_VK_FG_FX_MAX") ? std::clamp((float)atof(getenv("RX_VK_FG_FX_MAX")), 0.1f, 100.0f) : 8.0f;
+            char line[640];
+            int at = snprintf(line, sizeof line, "vk: fg effects: %d run(s) a recent frame:", s.fx_runs);
+            for (int i = 0; i < std::min(s.fx_runs, kFxRuns) && at < (int)sizeof line - 120; i++)
+                at += snprintf(line + at, sizeof line - at, " [%016llx %d %s x%d: %.1f%%%s]", (unsigned long long)runs_log[i].prog,
+                               runs_log[i].count, runs_log[i].indexed ? "idx" : "vtx", runs_log[i].inst, 100.0f * n[i] / px,
+                               100.0f * n[i] / px > max_share ? " dropped" : "");
+            logf("%s (FX1c)", line);
+        }
+        s.fx_frame_seen = now, s.fx_runs = 0;
+        fx_open.store(false, std::memory_order_relaxed);
+    }
+    if (!effect) {   // (the draw after a run: it ends there, on the same command buffer and target)
+        if (fx_open.load(std::memory_order_relaxed)) {
+            if (cmd == s.fx_cmd && color0 == s.fx_tex) end_pass_fn(cmd), fx_close_run(cmd);
+            else fx_open.store(false, std::memory_order_relaxed);
+        }
+        return;
+    }
+    if (fx_open.load(std::memory_order_relaxed) || s.fx_runs >= kFxRuns || now < s.fx_retry_at) return;
+    if (!color0 || !color0->image || !(color0->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+        color0->samples != VK_SAMPLE_COUNT_1_BIT || color0->type != VK_IMAGE_TYPE_2D)
+        return;
+    const uint32_t w = std::max(1u, color0->width >> level), h = std::max(1u, color0->height >> level);
+    if (!s.fx_before.image || s.fx_before.width != w || s.fx_before.height != h || s.fx_before.format != color0->format) {
+        if (!mblur_room()) {
+            s.fx_retry_at = now + 600;
+            logf("vk: fg effects: not 64 MB over the game's reserve free: no effect mask, asked again in 600 frames (FX1)");
+            return;
+        }
+    }
+    end_pass_fn(cmd);
+    if (!make_lens_image(cmd, s.fx_before, color0->format, w, h) || !make_lens_image(cmd, s.fx_after, color0->format, w, h)) {
+        s.fx_retry_at = now + 600;
+        return;
+    }
+    full_barrier(cmd);
+    const VkImageCopy c{{VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
+                        {w, h, 1}};
+    vkCmdCopyImage(cmd, color0->image, VK_IMAGE_LAYOUT_GENERAL, s.fx_before.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    full_barrier(cmd);
+    runs_log[s.fx_runs] = {prog, count, instances, indexed};
+    s.fx_runs++;
+    s.fx_cmd = cmd, s.fx_tex = color0, s.fx_image = color0->image, s.fx_gpu = color0->gpu, s.fx_level = level, s.fx_layer = layer;
+    fx_open.store(true, std::memory_order_relaxed);
+    if (!s.fx_told) {
+        s.fx_told = true;
+        logf("vk: fg effects: the frame's additive effects (glows, flames, sparkles) shown from the new frame in the made frames, "
+             "never doubled; each run of them judged alone (FX1c, RX_VK_FG_FX; %ux%u)", w, h);
+    }
+}
+/// (FX1c) at the upscale: a run still open ends here (temporal_upscale holds s.mu already)
+void fx_finish_frame(VkCommandBuffer cmd) {
+    State& s = st();
+    if (fx_open.load(std::memory_order_relaxed) && s.fx_frame_seen == texture_frame_no()) fx_close_run(cmd);
+    fx_open.store(false, std::memory_order_relaxed);
+}
+VkImage temporal_fx_mask(uint32_t* w, uint32_t* h) {
+    State& s = st();
+    if (s.fx_mask_ok != texture_frame_no() || !s.fx_mask.image) return VK_NULL_HANDLE;
+    if (w) *w = s.fx_mask.width;
+    if (h) *h = s.fx_mask.height;
+    return s.fx_mask.image;
+}
+
+bool temporal_lens_wanted() {
+    static const bool on = env_switch("RX_VK_LENS_FG") != 0;
+    return on && temporal_wanted();
+}
+
+bool temporal_lens_before(VkCommandBuffer cmd, Texture* color0, uint32_t level, uint32_t layer) {
+    if (!color0 || !color0->image || !(color0->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+        color0->samples != VK_SAMPLE_COUNT_1_BIT || color0->type != VK_IMAGE_TYPE_2D || !temporal_lens_wanted())
+        return false;
+    const uint32_t w = std::max(1u, color0->width >> level), h = std::max(1u, color0->height >> level);
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    const uint64_t now = texture_frame_no();
+    if (!make_lens_image(cmd, s.lens_before, color0->format, w, h) ||
+        !make_lens_image(cmd, s.lens_after, color0->format, w, h))
+        return false;
+    if (s.lens_before_frame != now) {
+        full_barrier(cmd);
+        const VkImageCopy c{{VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1}, {0, 0, 0},
+                            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+        vkCmdCopyImage(cmd, color0->image, VK_IMAGE_LAYOUT_GENERAL, s.lens_before.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+        full_barrier(cmd);
+        s.lens_before_frame = now;
+    }
+    return true;
+}
+
+void temporal_lens_after(VkCommandBuffer cmd, Texture* color0, uint32_t level, uint32_t layer) {
+    if (!color0 || !color0->image) return;
+    const uint32_t w = std::max(1u, color0->width >> level), h = std::max(1u, color0->height >> level);
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    if (!s.lens_after.image || s.lens_after.width != w || s.lens_after.height != h ||
+        s.lens_after.format != color0->format)
+        return;
+    full_barrier(cmd);
+    const VkImageCopy c{{VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1}, {0, 0, 0},
+                        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {w, h, 1}};
+    vkCmdCopyImage(cmd, color0->image, VK_IMAGE_LAYOUT_GENERAL, s.lens_after.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    full_barrier(cmd);
+    s.lens_after_frame = texture_frame_no();
+    if (!s.lens_told) {
+        s.lens_told = true;
+        logf("vk: lens fg: Lens of Truth eye pass (%ux%u, fmt %d) masked as stationary overlay for upscaler & FSR 3.1 FG "
+             "(LENS_FG1; RX_VK_LENS_FG=0: off)", w, h, (int)color0->format);
+    }
 }
 
 void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t height, Texture* depth, uint64_t camera,
@@ -985,13 +1938,15 @@ int temporal_status(char* b, size_t n) {
     char passed[64] = "";
     if (s.status_passed) snprintf(passed, sizeof passed, ", %llu left to the game's network", (unsigned long long)s.status_passed);
     snprintf(b, n, "; %s: %llu frames drawn%s, %llu made, jitter %+.3f %+.3f px%s, actor motion %llu draws in %llu "
-             "frames (%.3f ms CPU a frame; poses %llu read at the draw, %llu copied later), its images %llu MB%s",
+             "frames (%.3f ms CPU a frame; poses %llu read at the draw, %llu copied later, %llu still skipped, %llu rigid), its images %llu MB%s",
              name_of(mode), (unsigned long long)s.status_drawn, passed, (unsigned long long)s.engines_made,
              s.status_jitter[0], s.status_jitter[1], s.status_motion ? "" : " (no motion)",
              (unsigned long long)draws, (unsigned long long)frames, frames ? s.actor_ns / 1e6 / (double)frames : 0.0,
-             (unsigned long long)s.poses_read, (unsigned long long)s.poses_copied, (unsigned long long)(own >> 20), feature);
+             (unsigned long long)s.poses_read, (unsigned long long)s.poses_copied, (unsigned long long)s.actor_still_skipped,
+             (unsigned long long)s.actor_rigid_draws,
+             (unsigned long long)(own >> 20), feature);
     s.status_draws = s.actor_draws, s.status_frames = s.actor_frames, s.actor_ns = 0, s.status_drawn = s.status_passed = 0;
-    s.poses_read = s.poses_copied = 0;
+    s.poses_read = s.poses_copied = s.actor_still_skipped = s.actor_rigid_draws = s.actor_rigid_still = 0;
     return mode;
 }
 
@@ -1012,6 +1967,12 @@ void temporal_idle() {
     if (!s.holding.load(std::memory_order_relaxed)) return;
     std::lock_guard lk(s.mu);
     const uint64_t now = texture_frame_no();
+    // (LENS_FG1) Release Lens of Truth snapshot images once unequipped for > 300 frames (~5-10 s) so VRAM stays zero.
+    if ((s.lens_before.image || s.lens_after.image) && now > s.lens_after_frame + 300) {
+        drop_image(s.lens_before);
+        drop_image(s.lens_after);
+        s.lens_before_frame = s.lens_after_frame = 0;
+    }
     if (now - s.asked <= 120) return;   // (in use, or off for under 120 frames (2 s): kept, a row stepped through comes back at once)
     // (longshot, a stutter: kept too while DLSS or FSR 4 is still the Upscaler's choice. Each area change's loading screen has no
     // gameplay upscale for 2 s and more, and DLSS's feature let go then was made again at the next area's first frame: 44-78 ms
@@ -1035,28 +1996,89 @@ void temporal_note_skinned_draw(const SkinnedDraw& k) {
     static const bool off = env_switch("RX_VK_DLSS_ACTORS") == 0;
     if (off || !temporal_wanted() || !k.depth || !k.bones || k.bones_size < 48 || !k.object || k.object_size < 0x4c) return;
     State& s = st();
-    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    const int64_t t0 = prof_now();   // (ACT6c: invariant RDTSC, 0 syscalls vs clock_gettime)
     // (the time this draw's actor motion costs, less the time it waited for the lock: another thread's work there is counted
     // by that thread, and the wait would count it twice. Added under the lock)
     int64_t waited = 0;
     const auto take = [&] {
-        const std::chrono::steady_clock::time_point w = std::chrono::steady_clock::now();
+        if (s.mu.try_lock()) return;
+        const int64_t w = prof_now();
         s.mu.lock();
-        waited += (std::chrono::steady_clock::now() - w).count();
+        waited += prof_now() - w;
     };
-    const auto spent = [&] { s.actor_ns += (std::chrono::steady_clock::now() - t0).count() - waited; };
-    const uint64_t model = dlss_actor::key(k.vbuf, k.ibuf, k.count, k.base_vertex, k.program, 0);
-    uint32_t nbones = 0;
+    const auto spent = [&] { s.actor_ns += prof_now() - t0 - waited; };
+    // (2026-12-02, ACT2: OoT draws every skinned actor mesh twice per frame into 1746x982 c[122] d126 — prepass + main
+    // forward pass — with identical vbuf/ibuf/count/base_vertex/object/bones and only a different program hash (50.5-50.8%
+    // duplicate draws & skinned triangles in 61.log/62.log). Deduplicate multi-pass redraws before ub_read() and omit program
+    // from the model key so meshes also stay paired across material shader switches. RX_VK_DLSS_ACTOR_DEDUP=0 reverts.)
+    static const bool dedup = env_switch("RX_VK_DLSS_ACTOR_DEDUP") != 0;
+    const uint64_t now = texture_frame_no();
+    const uint64_t model = dlss_actor::key(k.vbuf, k.ibuf, k.count, k.base_vertex, dedup ? 0ull : k.program, 0);
+    // (ACT5: O(1) dedup hash over the exact 7 identity fields; exact field match verified on s.skins[idx])
+    const auto dedup_key = [&]() -> uint64_t {
+        uint64_t h = (uint64_t)(uintptr_t)k.depth ^ (k.vbuf * 0x9e3779b97f4a7c15ull) ^ (k.ibuf * 0xbf58476d1ce4e5b9ull) ^
+                     (k.object * 0x94d049bb133111ebull) ^ (k.bones * 0x517cc1b727220a95ull) ^
+                     ((uint64_t)(uint32_t)k.count << 32) ^ (uint32_t)k.base_vertex ^ (now * 0x2545f4914f6cdd1dull);
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ull;
+        return h ^ (h >> 27);
+    };
+    const uint64_t dh = dedup ? dedup_key() : 0ull;
+    const auto is_dup_locked = [&]() -> bool {
+        const uint32_t mask = State::kFrameTab - 1, gen = s.frame_tab_gen;
+        uint32_t slot = (uint32_t)dh & mask;
+        for (uint32_t probe = 0; probe < State::kFrameTab; probe++, slot = (slot + 1) & mask) {
+            if (s.dedup_gen[slot] != gen) return false;
+            if (s.dedup_hash[slot] != dh) continue;
+            const size_t idx = s.dedup_idx[slot];
+            if (idx >= s.skins.size()) continue;
+            const auto& o = s.skins[idx];
+            if (o.frame == now && o.k.depth == k.depth && o.k.vbuf == k.vbuf && o.k.ibuf == k.ibuf &&
+                o.k.count == k.count && o.k.base_vertex == k.base_vertex && o.k.object == k.object &&
+                o.k.bones == k.bones && o.k.program != k.program)
+                return true;
+        }
+        return false;
+    };
+    uint32_t nbones = 0, extra_fmt = 0;
     {
         take();
         std::lock_guard lk(s.mu, std::adopt_lock);
-        // (only the bones its vertices use are taken: a palette holds up to 280, a model uses a few dozen)
+        if (dedup && !s.skins.empty() && is_dup_locked()) return spent();
+        // (only the bones its vertices use are taken; 2026-12-02, ACT1: raised cap 280 -> 512 because Adult Link's
+        // bone palette is 13488 bytes = 281 bones and three of his sub-meshes use R16UI joint indices > 255.
+        // 2026-12-02, ACT3: never permanently cache bones_used()==0 in model_bones, and fall back to the full palette
+        // size when bones_used() fails so a streaming/bounds glitch never drops an actor mesh for the whole session.
+        // 2026-12-02, ACT4: cache extra_fmt (kTriple/kPair/kNormWeight) from bones_used() to strip 0xFF padding in
+        // 3-bone/7-bone RGBA8 weight attributes. RX_VK_DLSS_ACTOR_PAD_FIX=0 reverts.)
+        static const bool bones_fb = env_switch("RX_VK_DLSS_ACTOR_BONES_FALLBACK") != 0;
+        static const bool diag = env_switch("RX_VK_DLSS_ACTOR_DIAG") > 0;
+        const uint32_t pal_cap = (uint32_t)std::min<uint64_t>(k.bones_size / 48, 512);
         auto mb = s.model_bones.find(model);
-        if (mb == s.model_bones.end()) {
-            if (s.model_bones.size() > 4096) s.model_bones.clear();
-            mb = s.model_bones.emplace(model, bones_used(k)).first;
+        uint32_t used = 0;
+        if (mb != s.model_bones.end()) {
+            used = mb->second.nbones;
+            extra_fmt = mb->second.extra_fmt;
+        } else {
+            const char* fail_why = nullptr;
+            used = bones_used(k, &extra_fmt, diag ? &fail_why : nullptr);
+            if (used > 0) {
+                if (s.model_bones.size() > 4096) s.model_bones.clear();
+                s.model_bones.emplace(model, State::ModelInfo{used, extra_fmt});
+            } else {
+                static int fb_logged = 0;
+                if (diag && fb_logged < 24) {
+                    fb_logged++;
+                    logf("vk: actor-diag bones_used=0 (%s) prog=%016llx n=%d it=%d bv=%d vb=%llx/%llu/s%u ib=%llx bones=%llx/%llu -> %s(%u)",
+                         fail_why ? fail_why : "?", (unsigned long long)k.program, k.count, k.itype, k.base_vertex,
+                         (unsigned long long)k.vbuf, (unsigned long long)k.vsize, k.stride, (unsigned long long)k.ibuf,
+                         (unsigned long long)k.bones, (unsigned long long)k.bones_size,
+                         bones_fb ? "fallback" : "drop", bones_fb ? pal_cap : 0u);
+                }
+                if (bones_fb) used = pal_cap;
+            }
         }
-        nbones = (uint32_t)std::min<uint64_t>(mb->second, std::min<uint64_t>(k.bones_size / 48, 280));
+        nbones = std::min(used, pal_cap);
         if (!nbones) return spent();
     }
     // (its pose as this draw sees it: the origin and bones at the stream's place (ub_read: the submission's memory with the
@@ -1079,18 +2101,183 @@ void temporal_note_skinned_draw(const SkinnedDraw& k) {
     take();
     std::lock_guard lk(s.mu, std::adopt_lock);
     if (s.skins.size() >= 512) s.skins.clear();   // (no upscale for a while: what was kept is stale)
-    if (s.skins.empty()) s.pose_bytes.clear();    // (a frame's first: the poses read before are gone with their skins)
+    if (s.skins.empty()) {
+        s.pose_bytes.clear();    // (a frame's first: the poses read before are gone with their skins)
+        s.reset_frame_tabs();
+    }
+    if (dedup && !s.skins.empty() && is_dup_locked()) return spent();
     State::Skin d;
     d.k = k;
+    d.k.formats |= extra_fmt;   // (ACT4: strip 0xFF padding on 3/7-bone RGBA8 weight sets)
+    d.frame = now;
     d.nbones = nbones;
     if (read) {
         d.pose = (uint32_t)s.pose_bytes.size();
         s.pose_bytes.insert(s.pose_bytes.end(), pose.begin(), pose.end());
     }
-    int nth = 0;   // (the same model drawn twice in a frame: the n-th draw of it is the n-th the frame before)
-    for (const auto& o : s.skins) nth += dlss_actor::same_model(o.key, model);
-    d.key = dlss_actor::key(k.vbuf, k.ibuf, k.count, k.base_vertex, k.program, nth);
+    // (ACT5: O(1) model copy count via generation-stamped table)
+    const uint64_t mtag = model >> 8;
+    int nth = 0;
+    {
+        const uint32_t mask = State::kFrameTab - 1, gen = s.frame_tab_gen;
+        uint32_t slot = (uint32_t)(mtag ^ (mtag >> 17)) & mask;
+        for (uint32_t probe = 0; probe < State::kFrameTab; probe++, slot = (slot + 1) & mask) {
+            if (s.nth_gen[slot] != gen) {
+                s.nth_gen[slot] = gen, s.nth_model[slot] = mtag, s.nth_cnt[slot] = 1;
+                nth = 0;
+                break;
+            }
+            if (s.nth_model[slot] == mtag) {
+                nth = (int)s.nth_cnt[slot]++;
+                break;
+            }
+        }
+    }
+    d.key = dlss_actor::key(k.vbuf, k.ibuf, k.count, k.base_vertex, dedup ? 0ull : k.program, nth);
+    const uint16_t new_idx = (uint16_t)s.skins.size();
     s.skins.push_back(std::move(d));
+    if (dedup) {
+        const uint32_t mask = State::kFrameTab - 1, gen = s.frame_tab_gen;
+        uint32_t slot = (uint32_t)dh & mask;
+        for (uint32_t probe = 0; probe < State::kFrameTab; probe++, slot = (slot + 1) & mask) {
+            if (s.dedup_gen[slot] != gen) {
+                s.dedup_gen[slot] = gen, s.dedup_hash[slot] = dh, s.dedup_idx[slot] = new_idx;
+                break;
+            }
+        }
+    }
+    spent();
+}
+
+void temporal_note_rigid_draw(const SkinnedDraw& k) {
+    static const bool off = env_switch("RX_VK_DLSS_ACTORS") == 0 || env_switch("RX_VK_DLSS_ACTOR_RIGID") == 0;
+    if (off || !temporal_wanted() || !k.depth || !k.object || k.object_size < 0x4c) return;
+    State& s = st();
+    const int64_t t0 = prof_now();   // (ACT6c: invariant RDTSC; avoids ~5,000 clock_gettime syscalls/frame in Kokiri)
+    int64_t waited = 0;
+    const auto take = [&] {
+        if (s.mu.try_lock()) return;
+        const int64_t w = prof_now();
+        s.mu.lock();
+        waited += prof_now() - w;
+    };
+    const auto spent = [&] { s.actor_ns += prof_now() - t0 - waited; };
+    const uint64_t now = texture_frame_no();
+    // Deduplicate prepass + main pass (and previously-skipped static identity chunks via UINT16_MAX) before ub_read().
+    uint64_t dh = (uint64_t)(uintptr_t)k.depth ^ (k.vbuf * 0x9e3779b97f4a7c15ull) ^ (k.ibuf * 0xbf58476d1ce4e5b9ull) ^
+                  (k.object * 0x94d049bb133111ebull) ^ ((uint64_t)(uint32_t)k.count << 32) ^
+                  (uint32_t)k.base_vertex ^ (now * 0x2545f4914f6cdd1dull);
+    dh ^= dh >> 30;
+    dh *= 0xbf58476d1ce4e5b9ull;
+    dh ^= dh >> 27;
+    const auto is_dup_locked = [&]() -> bool {
+        if (s.rigid_tab_frame != now) return false;
+        const uint32_t mask = State::kRigidTab - 1, gen = s.rigid_dedup_gen_val;
+        uint32_t slot = (uint32_t)dh & mask;
+        for (uint32_t probe = 0; probe < State::kRigidTab; probe++, slot = (slot + 1) & mask) {
+            if (s.rigid_dedup_gen[slot] != gen) return false;
+            if (s.rigid_dedup_hash[slot] != dh) continue;
+            const uint16_t raw = s.rigid_dedup_idx[slot];
+            if (raw == UINT16_MAX) return k.bones == 0;   // (ACT6c: already seen & skipped as static identity on prepass)
+            if (raw >= s.rigids.size()) continue;
+            const auto& o = s.rigids[raw];
+            if (o.frame == now && o.k.depth == k.depth && o.k.vbuf == k.vbuf && o.k.ibuf == k.ibuf &&
+                o.k.count == k.count && o.k.base_vertex == k.base_vertex && o.k.object == k.object &&
+                o.k.program != k.program && (o.k.bones != 0 || k.bones == 0))
+                return true;
+        }
+        return false;
+    };
+    const auto insert_dedup_locked = [&](uint16_t val) {
+        if (s.rigid_tab_frame != now) {
+            s.rigids.clear();
+            s.reset_rigid_tab();
+            s.rigid_tab_frame = now;
+        }
+        if (s.rigid_dedup_entries >= State::kRigidTab / 2) return;
+        const uint32_t mask = State::kRigidTab - 1, gen = s.rigid_dedup_gen_val;
+        uint32_t slot = (uint32_t)dh & mask;
+        for (uint32_t probe = 0; probe < State::kRigidTab; probe++, slot = (slot + 1) & mask) {
+            if (s.rigid_dedup_gen[slot] != gen) {
+                s.rigid_dedup_gen[slot] = gen;
+                s.rigid_dedup_hash[slot] = dh;
+                s.rigid_dedup_idx[slot] = val;
+                s.rigid_dedup_entries++;
+                break;
+            }
+        }
+    };
+    {
+        take();
+        std::lock_guard lk(s.mu, std::adopt_lock);
+        if (is_dup_locked()) return spent();
+        if (s.rigid_tab_frame == now && s.rigids.size() >= 2048) return spent();
+    }
+    float u1[19]{};   // (76 bytes: 0x00..0x2F = 3x4 row-major matrix, 0x40..0x4B = grid origin xyz)
+    if (!ub_read(k.object, u1, sizeof u1)) return;
+    float mat[12];
+    std::memcpy(mat, u1, sizeof mat);
+    const float orig[3] = {u1[16], u1[17], u1[18]};
+    const bool ident = mat[0] == 1.0f && mat[1] == 0.0f && mat[2] == 0.0f && mat[3] == 0.0f &&
+                       mat[4] == 0.0f && mat[5] == 1.0f && mat[6] == 0.0f && mat[7] == 0.0f &&
+                       mat[8] == 0.0f && mat[9] == 0.0f && mat[10] == 1.0f && mat[11] == 0.0f;
+    if (ident) {
+        // (ACT6c) Static world-space terrain/wall/cliff chunks have exact identity u1[0x00..0x2F] and no 1-bone u3/u4:
+        // their grid origin jumps by 10-unit cells and never moves smoothly, so skip them immediately and mark dh so
+        // the main pass skips ub_read() too.
+        if (k.bones == 0) {
+            take();
+            std::lock_guard lk(s.mu, std::adopt_lock);
+            insert_dedup_locked(UINT16_MAX);
+            return spent();
+        }
+        float bm[12];
+        if (!ub_read(k.bones, bm, sizeof bm)) return;
+        std::memcpy(mat, bm, sizeof mat);
+    }
+    // Sanity-check: finite origin & matrix, reasonable bounds, non-degenerate 3x3 basis.
+    for (int c = 0; c < 3; c++)
+        if (!std::isfinite(orig[c]) || std::fabs(orig[c]) > 1e6f) return;
+    for (int i = 0; i < 12; i++)
+        if (!std::isfinite(mat[i])) return;
+    if (std::fabs(mat[3]) > 1e6f || std::fabs(mat[7]) > 1e6f || std::fabs(mat[11]) > 1e6f) return;
+    for (int r = 0; r < 3; r++) {
+        const float l2 = mat[r * 4] * mat[r * 4] + mat[r * 4 + 1] * mat[r * 4 + 1] + mat[r * 4 + 2] * mat[r * 4 + 2];
+        if (!(l2 >= 1e-6f && l2 <= 1e6f)) return;
+    }
+    const float det = mat[0] * (mat[5] * mat[10] - mat[6] * mat[9]) -
+                      mat[1] * (mat[4] * mat[10] - mat[6] * mat[8]) +
+                      mat[2] * (mat[4] * mat[9] - mat[5] * mat[8]);
+    if (!std::isfinite(det) || std::fabs(det) < 1e-9f) return;
+    State::Rigid r;
+    r.k = k;
+    r.frame = now;
+    r.model = dlss_actor::key(k.vbuf, k.ibuf, k.count, k.base_vertex, 0ull, 0) >> 8;
+    std::memcpy(r.pose, orig, 12);
+    std::memset(r.pose + 12, 0, 4);
+    std::memcpy(r.pose + 16, mat, 48);
+    r.place[0] = orig[0] + mat[3];
+    r.place[1] = orig[1] + mat[7];
+    r.place[2] = orig[2] + mat[11];
+    uint64_t ph = r.model ^ 0x9e3779b97f4a7c15ull;
+    uint32_t pw[16];
+    std::memcpy(pw, r.pose, 64);
+    for (int i = 0; i < 16; i++) {
+        ph ^= (uint64_t)pw[i] + 0x9e3779b97f4a7c15ull + (ph << 6) + (ph >> 2);
+        ph *= 0xff51afd7ed558ccdull;
+    }
+    r.pose_hash = ph ^ (ph >> 31);
+    take();
+    std::lock_guard lk(s.mu, std::adopt_lock);
+    if (s.rigid_tab_frame != now) {
+        s.rigids.clear();
+        s.reset_rigid_tab();
+        s.rigid_tab_frame = now;
+    }
+    if (s.rigids.size() >= 2048 || is_dup_locked()) return spent();
+    const uint16_t new_idx = (uint16_t)s.rigids.size();
+    s.rigids.push_back(std::move(r));
+    insert_dedup_locked(new_idx);
     spent();
 }
 
@@ -1181,7 +2368,7 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     s.cam.valid = false;   // (each frame's own camera)
     struct SkinsDone {     // (the skinned draws, each frame's own too: actor_motion takes them, or they go here)
         State& s;
-        ~SkinsDone() { s.skins.clear(); }
+        ~SkinsDone() { s.skins.clear(); s.rigids.clear(); s.reset_rigid_tab(); }
     } skins_done{s};
 
     Engine& engine = engine_of(mode);
@@ -1283,10 +2470,12 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     std::memcpy(projection, cam.projection, sizeof projection);
     dlss_math::unjitter(projection, cam.jitter);
     bool fsr_flip = false;
+    fsr3_math::Camera fsr_cam{};
+    bool has_fsr_cam = false;
     if (engine.e->fsr_depth) {
-        fsr3_math::Camera fc;
-        if (!fsr3_math::camera_from_projection(projection, fc)) return fail("the scene's projection is not one FSR takes");
-        fsr_flip = fc.flip_depth;
+        if (!fsr3_math::camera_from_projection(projection, fsr_cam)) return fail("the scene's projection is not one FSR takes");
+        fsr_flip = fsr_cam.flip_depth;
+        has_fsr_cam = true;
     }
     const uint64_t now = texture_frame_no();
     const uint64_t last = s.last_frame;
@@ -1304,7 +2493,14 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     float previous[16];
     std::memcpy(previous, s.last_vp, sizeof previous);
     dlss_math::unjitter(previous, s.last_jitter);
-    const bool motion = !reset && dlss_math::reprojection(cam.current, previous, pc.reproject);
+    bool motion = !reset && dlss_math::reprojection(cam.current, previous, pc.reproject);
+    // (2026-12-03, CAM_CUT1) Catch camera cuts, room/position teleports, and sudden FOV snaps directly from camera
+    // matrices so both the temporal upscaler and FSR 3.1 FI reset cleanly instead of smearing two scenes together.
+    static const bool cam_cut_on = env_switch("RX_VK_CAM_CUT_RESET") != 0;
+    if (motion && cam_cut_on && dlss_math::is_camera_cut(pc.reproject, projection, s.last_proj)) {
+        motion = false;
+        reset = true;
+    }
     if (!motion) reset = true;   // (without a valid reprojection, prior history has no mapping to this camera)
     pc.jitter[0] = cam.jitter[0], pc.jitter[1] = cam.jitter[1];
     pc.size[0] = (int32_t)rw, pc.size[1] = (int32_t)rh;
@@ -1321,7 +2517,7 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
 
     const auto prep = [&] {
         const VkDescriptorImageInfo info[5] = {{s.point, in_view, VK_IMAGE_LAYOUT_GENERAL},
-                                               {s.point, dview, VK_IMAGE_LAYOUT_GENERAL},
+                                               {s.point, dview, ds_layout(cam.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)},
                                                {VK_NULL_HANDLE, s.color.view, VK_IMAGE_LAYOUT_GENERAL},
                                                {VK_NULL_HANDLE, s.depth.view, VK_IMAGE_LAYOUT_GENERAL},
                                                {VK_NULL_HANDLE, s.motion.view, VK_IMAGE_LAYOUT_GENERAL}};
@@ -1337,11 +2533,41 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
         vkCmdDispatch(cmd, (rw + 7) / 8, (rh + 7) / 8, 1);
     };
     full_barrier(cmd);   // (the scene's colour and depth, written before)
+    texture_transition_layout(cmd, cam.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);   // (DS1)
     prep();
     full_barrier(cmd);
     // (what moves by itself: the skinned draws drawn again over the camera's motion, with their own)
     const int actors = actor_motion(cmd, cam, previous, rw, rh, dview, motion);
     if (actors) full_barrier(cmd);
+    // (2026-12-03, LENS_FG1) If OoT's Lens of Truth eye pass drew this frame, stamp zero motion and near-plane depth
+    // onto the modified ring/sparkle pixels so the upscaler & FSR 3.1 FI lock the eye cleanly without ghost rings.
+    if (s.lens_before_frame == now && s.lens_after_frame == now && s.lens_before.view && s.lens_after.view &&
+        make_lens_pipeline()) {
+        static const float lens_thresh = [] {
+            const char* e = getenv("RX_VK_LENS_FG_THRESH");
+            return e && *e ? std::clamp((float)atof(e), 0.005f, 1.0f) : 0.05f;
+        }();
+        const struct { int32_t size[2]; float thresh, near_depth; } lpc{
+            {(int32_t)rw, (int32_t)rh}, lens_thresh, fsr_flip ? 0.9999f : 0.0001f};
+        const VkDescriptorImageInfo linfo[4] = {
+            {s.linear, s.lens_before.view, VK_IMAGE_LAYOUT_GENERAL},
+            {s.linear, s.lens_after.view, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, s.depth.view, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, s.motion.view, VK_IMAGE_LAYOUT_GENERAL},
+        };
+        VkWriteDescriptorSet lw[4]{};
+        for (uint32_t i = 0; i < 4; i++) {
+            lw[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            lw[i].dstBinding = i, lw[i].descriptorCount = 1, lw[i].pImageInfo = &linfo[i];
+            lw[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        }
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.lens_pipe);
+        vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.lens_layout, 0, 4, lw);
+        vkCmdPushConstants(cmd, s.lens_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof lpc, &lpc);
+        vkCmdDispatch(cmd, (rw + 7) / 8, (rh + 7) / 8, 1);
+        full_barrier(cmd);
+    }
+    if (temporal_fx_wanted()) fx_finish_frame(cmd);   // (2026-12-03, FX1c: a run of additive effects still open ends here)
     if (show_motion && actors) {   // (RX_VK_DLSS_DEBUG=motion: the motion as it is now, the actors' in it)
         pc.flags = 4;
         prep();
@@ -1372,9 +2598,12 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
         return false;   // (the network writes its output over whatever the evaluation did)
     }
     full_barrier(cmd);
+    // (2026-12-03, MB1) the picture blurred along its motion first when RX_VK_MBLUR asks (mblur_apply): the output pass then
+    // reads the blurred copy, sharpening included; otherwise the engine's picture as before
+    const VkImageView picture = mblur_apply(cmd, projection, fsr_flip, reset, motion, rw, rh) ? s.blur.view : s.output.view;
     {
         const int32_t opc[2] = {(int32_t)ow, (int32_t)oh};
-        const VkDescriptorImageInfo info[2] = {{native ? s.linear : s.point, s.output.view, VK_IMAGE_LAYOUT_GENERAL},
+        const VkDescriptorImageInfo info[2] = {{native ? s.linear : s.point, picture, VK_IMAGE_LAYOUT_GENERAL},
                                                {VK_NULL_HANDLE, out_view, VK_IMAGE_LAYOUT_GENERAL}};
         VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
         w[0].dstBinding = 0, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -1402,6 +2631,17 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     // (NVIDIA DLSS Frame Generation through NGX, vk_dlss.cpp: this frame's depth, motion and camera for the present's made
     // frames. Nothing unless the run asked for it)
     dlss_fg_inputs(cmd, f, cam.projection, cam.current, cam.jitter, motion);
+    // (2026-12-02, FSR3_INP1) When AMD FSR 3.1 runs on this temporal chain, publish our already-prepared reversed depth and
+    // actor-tracked motion directly to fsr3_inputs (skipping fsr3_inputs::prepare's 27.5 MB images, fsr3_prep.comp, and take_motion copy).
+    if (fsr3_inputs::share_with_temporal() && (fsr3fi::frames_wanted() || fsr3_inputs::fg_wanted()) && has_fsr_cam &&
+        iw == rw && ih == rh && s.depth.view && s.motion.view) {
+        fsr3_inputs::publish_temporal(s.color.view, s.depth.view, s.depth.image, s.motion.view, s.motion.image, rw, rh,
+                                      f.jitter, fsr_cam, reset, now);
+    } else if (motion && (fsr3fi::frames_wanted() || fsr3_inputs::fg_chain_wanted()) && f.motion.image) {
+        const bool took = fsr3_inputs::take_motion(cmd, f.motion.image, rw, rh);
+        static bool told = false;
+        if (took && !told) told = true, logf("vk: frame generation: the chain's motion (the skinned draws' own in it: %d this frame)", actors);
+    }
     s.last_frame = now;
     s.drawn_mode = draw_mode;
     s.last_jitter[0] = cam.jitter[0], s.last_jitter[1] = cam.jitter[1];
@@ -1410,6 +2650,7 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     s.status_drawn++;
 
     std::memcpy(s.last_vp, cam.current, sizeof s.last_vp);
+    std::memcpy(s.last_proj, projection, sizeof s.last_proj);
     s.jitter.publish(rw, rh, (uint32_t)dlss_jitter_phases(rw, rh, dw, dh), now);
     if (s.reason) logf("vk: %s draws the upscale again (frame %llu)", engine.e->name, (unsigned long long)now);
     s.reason = nullptr;
@@ -1417,6 +2658,13 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     // draws and keeps its history. A frame of it then has the game's picture of the frames either side to be measured against)
     static const bool alternate = getenv("RX_VK_DLSS_DEBUG") && !strcmp(getenv("RX_VK_DLSS_DEBUG"), "alternate");
     if (alternate && (now & 1)) return false;
+    // (2026-11-28, LB2) The share the upscaler really draws from, render width of output width in 1/10000 to the nearest 1 %:
+    // the base PS5's 1746 of 1920 is 9100 where the Render resolution row reads 100 %. The texture LOD bias follows it
+    // (upscale_lod_bias), the samplers made again when it changes
+    if (ow) {
+        const int share = (int)((uint64_t)rw * 100u / ow) * 100;
+        if (temporal_share.exchange(share, std::memory_order_acq_rel) != share) samplers_changed();
+    }
     if (s.told_first != engine.e) {
         s.told_first = engine.e;
         logf("vk: %s draws OoT's upscale: %ux%u -> %ux%u%s", name_of(mode), rw, rh, ow, oh,

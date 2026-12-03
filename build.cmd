@@ -4,7 +4,8 @@ rem folder, the same as build.sh does on Linux/WSL, with the same eboot.bin from
 rem Windows tools (LLVM 18.1.8, Python 3.12 with the build's packages, a64emit.dll, zbic.dll, ps5-native-tool.exe) come in
 rem deps\windows\, the rest of what the build needs in deps\, as for build.sh.
 rem
-rem   build.cmd [your oot.nup] [--jobs N] [--out DIR] [--skip-hash-check]
+rem   build.cmd [your oot.nup] [--jobs N] [--out DIR]
+rem (3.0.0) --skip-hash-check is passed by default: players with good dumps were told theirs was wrong. The build says so.
 rem
 rem Or put your oot.nup in this folder, beside build.cmd, and double-click it: the .nup beside it is used (no path to set
 rem anywhere), and the options are the ones in build_args.txt (one line, e.g. --jobs 3) if it is there.
@@ -57,10 +58,24 @@ if not defined GAME (
     goto :fail
 )
 
-"%PY%" -I -u "%HERE%\ps5\win_build.py" "%GAME%" --tools "%TOOLS%" --log "%HERE%\build.log" %REST%
+echo build: runs with --skip-hash-check ^(on by default since 3.0.0^): your game file is not hash checked. If the game
+echo        crashes or shows wrong pictures, check your dump first.
+"%PY%" -I -u "%HERE%\ps5\win_build.py" "%GAME%" --tools "%TOOLS%" --log "%HERE%\build.log" --skip-hash-check %REST%
 if errorlevel 1 goto :fail
 echo.
 echo Done. The title folder is %HERE%\dist\PPSA93339 ^(build.log has the whole output^).
+echo.
+echo ################################################################################################################
+echo #  Warning
+echo #  The first start or two after shader preparation can show a black title screen. Right after the cache is built,
+echo #  the console reads it for the first time, and the game's title screen can finish loading before its background has loaded.
+echo #  If it sits for a while with nothing appearing, press a button and the title menu should come up. If that doesn't help:
+echo #  Close the title and start it again (it can take two or three tries). Once the cache has been read, the title
+echo #  screen comes up normally and it doesn't happen again on later starts. Nothing needs to be deleted or rebuilt.
+echo #  Loading a save on these first starts can also be slower than usual while the game finishes reading its shaders.
+echo #  It's back to normal after that.
+echo ################################################################################################################
+echo.
 echo build finished > "%HERE%\build.status"
 pause
 exit /b 0
