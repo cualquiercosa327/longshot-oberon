@@ -8,7 +8,6 @@ for the full list. The `.pdf` pages have pictures from the console (crops of my 
 
 | File | What | Kind |
 |---|---|---|
-| [01-world-unload-after-load-menu.pdf](01-world-unload-after-load-menu.pdf) | The world unloading after the Load menu (MC1) | PS5 memory, visual |
 | [02-r2-prompt-hud-tracking.pdf](02-r2-prompt-hud-tracking.pdf) | The R2 / Shoot Arrow prompt shuddering (HB7 + HB8) | Frame generation, HUD |
 | [03-poe-souls-and-glowing-effects.pdf](03-poe-souls-and-glowing-effects.pdf) | Poe souls and glows ghosting; the effects mask (FX1, off) | Frame generation, experimental |
 | [04-crawlspace-fg-experiments.pdf](04-crawlspace-fg-experiments.pdf) | Crawlspace smear: what was tried and reverted | Frame generation |
