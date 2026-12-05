@@ -470,12 +470,17 @@ def main():
         # (2026-11-23, PS5_VK_LTO=thin) The link compiles the bitcode, so it must read it: the linker (prospero-lld runs the
         # ld.lld of the newest llvm-config it finds) may not be older than the clang that made it. Checked here, not left to a
         # "bitcode version" error at the end of a long link
-        cc = os.environ.get("PS5_CLANG") or shutil.which("clang") or "clang"
-        cc_v = llvm_major([cc, "--version"])
-        ld_v = llvm_major([os.environ.get("LLVM_CONFIG") or "llvm-config", "--version"] if os.name == "nt" else
-                          [os.path.join(SDK, "bin", "prospero-llvm-config"), "--version"])
-        print("ps5: ThinLTO: clang %d, the linker's LLVM %d" % (cc_v, ld_v), flush=True)
-        if not cc_v or not ld_v or ld_v < cc_v:
+        # (3.0.1) Not on Windows: ps5/tools/link.py links with the ld.lld.exe beside the clang.exe, both from the one LLVM release
+        # in deps/windows/llvm, so they can't differ. Asking llvm-config.exe there only failed for the wrong reasons (a player's
+        # antivirus kept it from answering: "the linker's LLVM 0")
+        if os.name == "nt":
+            print("ps5: ThinLTO: clang.exe and ld.lld.exe from the same LLVM (deps/windows/llvm)", flush=True)
+        else:
+            cc = os.environ.get("PS5_CLANG") or shutil.which("clang") or "clang"
+            cc_v = llvm_major([cc, "--version"])
+            ld_v = llvm_major([os.path.join(SDK, "bin", "prospero-llvm-config"), "--version"])
+            print("ps5: ThinLTO: clang %d, the linker's LLVM %d" % (cc_v, ld_v), flush=True)
+        if os.name != "nt" and (not cc_v or not ld_v or ld_v < cc_v):
             print("ps5/build.py: PS5_VK_LTO=thin: the linker's LLVM (%d) must be the clang's (%d) or newer; build without "
                   "PS5_VK_LTO, or install the matching lld" % (ld_v, cc_v), file=sys.stderr)
             return 1
