@@ -427,6 +427,50 @@ static void fs_dump(const char *guest, const char *host) {
     ReleaseSRWLockExclusive(&lock);
     hos_log("fs: dumped %s (%llu bytes) to fsdump/%s%s", guest, total, name, dst == INVALID_HANDLE_VALUE ? ": FAILED" : "");
 }
+/* (3.0.1, issue 16) A save file the game may write but this process can't open for writing: imported by a transfer tool
+   as another owner (root:root 0644). The game took the failed open as "not found" and stayed on "Saving..." for good.
+   Made ours again: its mode widened (works when we own it), else its contents copied into a new file of ours beside it
+   and that put in its place (works when the folder is writable). Neither: one clear log line saying what to do. */
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+static int fs_claim_unwritable(const char *g, const char *path) {
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return 0;   /* (really not there: the game creates it) */
+#ifndef _WIN32
+    if (chmod(path, 0666) == 0) {
+        HANDLE t = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+        if (t != INVALID_HANDLE_VALUE) {
+            CloseHandle(t);
+            hos_log("fs: %s could not be written; its permissions were widened (issue 16)", g);
+            return 1;
+        }
+    }
+#endif
+    char tmp[HOS_FS_PATH + 16];
+    snprintf(tmp, sizeof tmp, "%s.claim", path);
+    HANDLE src = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE dst = src != INVALID_HANDLE_VALUE ? CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                                             : INVALID_HANDLE_VALUE;
+    int ok = dst != INVALID_HANDLE_VALUE;
+    if (ok) {
+        static char buf[1 << 16];
+        DWORD got = 0, put = 0;
+        while (ReadFile(src, buf, sizeof buf, &got, NULL) && got)
+            if (!WriteFile(dst, buf, got, &put, NULL) || put != got) { ok = 0; break; }
+        CloseHandle(dst);
+    }
+    if (src != INVALID_HANDLE_VALUE) CloseHandle(src);
+    if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        hos_log("fs: %s could not be written; it was copied into a file of this title's own (issue 16)", g);
+        return 1;
+    }
+    if (dst != INVALID_HANDLE_VALUE) DeleteFileA(tmp);
+    hos_log("fs: %s can be read but not written (another owner or a read-only mode: imported saves?). Saving will not "
+            "finish. Over FTP, give the title's user/save folder write permission (chmod -R 777) and start again", g);
+    return 0;
+}
+
 /* (2026-12-02, DF_STANDIN: ported from LongshotMain game/oot_damaged_files.c)
    Incomplete 23.3 GB OoT dumps (~25,020,741,061 bytes vs 23.8 GB) hold three .bntx.zs textures whose start is
    zeros instead of a zstd frame. OoT fails any 3D model referencing them (e.g. invisible Fairy Fountain grotto
@@ -543,6 +587,9 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
     if (!want_write) hos_stand_in_damaged(g, path, sizeof path);
     HANDLE h = CreateFileA(path, GENERIC_READ | (want_write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE && want_write && fs_claim_unwritable(g, path))   /* (issue 16) */
+        h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
     if (away) hos_vcore_back();
     if (h == INVALID_HANDLE_VALUE) {
         if (hos_trace || fs_trace()) hos_log("fs: OpenFile(%s): not found", g);

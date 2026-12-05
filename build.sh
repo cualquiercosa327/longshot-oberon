@@ -18,6 +18,9 @@
 # --out DIR          also copy the finished PPSA93339 folder into DIR
 # --skip-hash-check  on by default since 3.0.0 (see below); still taken, it changes nothing
 set -euo pipefail
+# (3.0.1, issue 13) sort and comm in one byte order whatever the system's locale: with en_US.UTF-8, link.sh's comm
+# found sort's output "not in sorted order" and the link stopped
+export LC_ALL=C
 
 TITLE_ID=PPSA93339
 VERSION=3.0.0

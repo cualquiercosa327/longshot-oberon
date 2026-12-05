@@ -226,6 +226,10 @@ these first starts can also be slower than usual. It's back to normal after that
 Coming from the old `PPSA99024` Hookshot folder? Move its `cache/` into `PPSA93339/` and you keep the prepared shaders.
 Then rename `hookshot_env.txt` to `longshot_env.txt`: this build reads only the new name.
 
+**Bringing saves over?** Copy them into `PPSA93339/user/save/` and make sure the title can write them. A transfer tool
+that copies them as another owner (root, read-only) leaves the game on "Saving..." for good. Since 3.0.1 the title takes
+such files over itself when it can, and otherwise says so in its log; over FTP, `chmod -R 777` on `user/save/` fixes it.
+
 ---
 
 ## Addons: mods and button prompts

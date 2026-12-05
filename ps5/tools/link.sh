@@ -8,6 +8,7 @@
 # tool (ELF to the console's fake SELF) and its libc.prx. The title folder, dist/<titleId>/, gets the signed
 # eboot.bin, sce_sys/ and sce_module/; image.bin (made from your game by the lift) goes beside it, in dist/ only.
 set -euo pipefail
+export LC_ALL=C   # (issue 13: sort and comm below in one byte order, whatever the locale)
 work=$1 image=$2
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 sdk=${PS5_PAYLOAD_SDK:?} vulkan=${PS5_VULKAN:?} ffmpeg=${PS5_FFMPEG:?}
