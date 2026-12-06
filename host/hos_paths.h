@@ -80,7 +80,7 @@ static inline DWORD hos_game_path_a(char *buf, DWORD size) {
 }
 #endif
 
-/* (longshot) The window's title: the game's own name, "The Legend of Zelda: Ocarina of Time (Longshot)", the first line of
+/* (longshot) The window's title: the game's own name, "T2NhcmluYSBvZiBUaW1lIE5TMg== (Longshot)", the first line of
    longshot_title.txt in the game folder (UTF-8), which the builder writes from the game's .nup (nx2/game_title.py); fallback
    when the folder has none (a build from an unpacked dump, a development build). Read once */
 #include <stdio.h>

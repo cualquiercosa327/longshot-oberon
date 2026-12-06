@@ -7,7 +7,7 @@
 <h1 align="center">Longshot Oberon</h1>
 
 <p align="center">
-  <b>The Legend of Zelda: Ocarina of Time (Switch 2) recompiled, running natively on the base PlayStation 5</b><br>
+  <b>T2NhcmluYSBvZiBUaW1lIE5TMg== (Switch 2) recompiled, running natively on the base PlayStation 5</b><br>
   Title <code>PPSA93339</code> · locked 30 fps STABLE up to 60 with built-in framegen · built from your own game file in one command, on Linux, WSL or Windows
 </p>
 
@@ -37,8 +37,7 @@
 ---
 ## Introduction
 
-Longshot Oberon is a port of [Longshot](#upstream-longshot-for-pc), the static recompilation of *The Legend of Zelda:
-Ocarina of Time* for Nintendo Switch 2, to the **base PS5**. *Oberon* is the codename of the base PS5's system-on-chip,
+Longshot Oberon is a port of [Longshot](#upstream-longshot-for-pc), the static recompilation of *T2NhcmluYSBvZiBUaW1lIE5TMg==* for Nintendo Switch 2, to the **base PS5**. *Oberon* is the codename of the base PS5's system-on-chip,
 and this port is tuned for it specifically: its 12 GB of memory for a title, its 6.5 cores' worth of CPU time, and its
 RDNA2-class GPU driven through RADV, Mesa's Vulkan driver, built for the console.
 

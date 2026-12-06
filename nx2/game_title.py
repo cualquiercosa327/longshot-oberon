@@ -25,7 +25,7 @@ SUFFIX = " (Longshot)"
 ICON, NAME = 3, 5
 # (the names in a .nup are fit for a file name: its dumper drops what Windows refuses in one, so the colon of the name the game
 # itself shows is gone. These are the names as the games write them, by title id)
-NAMES = {0x0400486024DEC000: "The Legend of Zelda: Ocarina of Time"}
+NAMES = {0x0400486024DEC000: "T2NhcmluYSBvZiBUaW1lIE5TMg=="}
 
 
 def records(blob):

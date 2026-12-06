@@ -7,7 +7,7 @@
 #
 # Everything the build needs comes in deps/ (the release zip): clang/lld 18, Python with its packages, the PS5 payload
 # SDK, RADV (PS5_Mesa) and PS5_Vulkan's link tools, FFmpeg, zstd, the Vulkan headers and PS5_MihawkGen. Nothing is
-# downloaded and nothing needs installing. The only input is your game file: The Legend of Zelda: Ocarina of Time
+# downloaded and nothing needs installing. The only input is your game file: T2NhcmluYSBvZiBUaW1lIE5TMg==
 # (Switch 2) 1.1.1 as a .nup. Its title and update, the hashes the .nup holds for each file the build reads, and the
 # game's program (EXEFS_SHA256 below) are checked before anything is built.
 #
