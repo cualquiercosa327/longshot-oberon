@@ -6,7 +6,7 @@
 - At the end, a boxed warning about the black title screen on the first start or two after the shader preparation.
 - Version 3.0.0 (`VERSION` in `build.sh` and `win_build.py`).
 
-**PREMADE-PROFILES**
+**PREMADE_PROFILES**
 - Every profile now carries every switch the tested setup sets, including the ones whose value differs from the code's
   own default (occlusion queries on, FSR frame generation, the texture and hitch values, the pipeline wait…), so nothing
   silently changes between profiles. The lines meant to be changed are marked "yours".
