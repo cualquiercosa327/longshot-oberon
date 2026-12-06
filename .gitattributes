@@ -6,3 +6,4 @@
 *.profdata binary
 *.bgyml binary
 *.fgw binary
+CONTRIBUTORS.md export-ignore
